@@ -7,7 +7,7 @@ LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编�
 
 - [下载最新版本（Windows 64 位）](https://gitee.com/yangwxk/LF-Client/releases/latest) —— 解压即用，不需要额外安装任何运行库
 - [全部发行版](https://gitee.com/yangwxk/LF-Client/releases)
-- 想自己编译：见文末「从源码构建」（需要 DDNet 的 `ddnet-libs` 依赖包，不在仓库里）
+- 想自己编译：见文末「从源码构建」（克隆后先拉第三方依赖，再照官方方式构建）
 
 > 首次运行：解压后双击 `DDNet.exe` 即可；`启动网易云(精确同步).bat` 只有用网易云歌词/进度时才需要。
 
@@ -75,7 +75,7 @@ cmake --build build --target DDNet.exe
 ```
 
 产物 `build\DDNet.exe`，连 `src\ddnet\data` 和同目录 DLL 一起拷进成品文件夹即可运行。
-`ddnet-libs`（第三方依赖）不在本包里，按官方 submodule 或预编译库方式获取。
+第三方依赖 `ddnet-libs` 走官方 submodule：克隆后先执行 `git submodule update --init --recursive`，再 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` 构建。
 
 ## 红线
 

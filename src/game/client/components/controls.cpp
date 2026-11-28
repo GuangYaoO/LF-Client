@@ -1,0 +1,1098 @@
+/* (c) Magnus Auvinen. See licence.txt in the root of the distribution for more information. */
+/* If you are missing that file, acquire a complete release at teeworlds.com.                */
+#include "controls.h"
+
+#include <base/dbg.h>
+#include <base/io.h>
+#include <base/mem.h>
+#include <base/time.h>
+#include <base/vmath.h>
+
+#include <cstdio>
+#include <cstring>
+
+#include <engine/client.h>
+#include <engine/shared/config.h>
+
+// 灵动岛音乐播放器展开时冻结游戏输入（hud.cpp 定义）
+extern bool g_MusicPlayerActive;
+
+// 自动切锤的临时诊断日志（排查完可以整段删掉）
+static void AutoHammerLog(const char *pFormat, int A = 0, int B = 0, int C = 0, int D = 0)
+{
+	IOHANDLE File = io_open("D:/a/hammer_dbg.txt", IOFLAG_APPEND);
+	if(!File)
+		return;
+	char aBuf[128];
+	std::snprintf(aBuf, sizeof(aBuf), pFormat, A, B, C, D);
+	io_write(File, aBuf, (int)std::strlen(aBuf));
+	io_write_newline(File);
+	io_close(File);
+}
+
+#include <generated/protocol.h>
+
+#include <game/client/components/camera.h>
+#include <game/client/components/chat.h>
+#include <game/client/components/menus.h>
+#include <game/client/music_island.h>
+#include <game/client/components/scoreboard.h>
+#include <game/client/gameclient.h>
+#include <game/collision.h>
+#include <game/gamecore.h>
+#include <game/localization.h>
+#include <game/mapitems.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+// 自动切锤用的原始状态：+fire 命令的真实按下状态（会被引擎原始字段的变化修正）
+static bool g_AutoHammerFireDown[NUM_DUMMIES] = {false, false};
+
+// 自动切锤的状态（放函数外，死亡/重开要能清干净）
+static int s_AutoHammerState = 0; // 0 空闲，1 请求切锤，2 补开火，3 拿着锤子不放，4 回切原武器
+static int s_AutoHammerRestoreWeapon = -1;
+static int s_AutoHammerWaitTicks = 0;
+// 上一 tick 我们自己写进 m_Fire / m_WantedWeapon 的值。引擎把玩家的按键直接写进这两个字段，
+// 所以「原始值 != 我们上次写的值」就说明是玩家自己动了手 —— 这比监听按键事件可靠，
+// 松手事件丢失（切窗口/在窗口外松开）时也不会卡在锤子上。
+static int s_AutoHammerWrittenFire = -1;
+static int s_AutoHammerWrittenWant = -1;
+// 从「补开火」进入「回切」时，如果玩家还按着左键，就先不让它重新触发切锤，
+// 必须等松手再按。否则长按会一直停在锤子上永远回不去。
+static bool s_AutoHammerBlockRearm = false;
+
+static void ResetAutoHammerSwitch()
+{
+	s_AutoHammerState = 0;
+	s_AutoHammerRestoreWeapon = -1;
+	s_AutoHammerWaitTicks = 0;
+	s_AutoHammerWrittenFire = -1;
+	s_AutoHammerWrittenWant = -1;
+	s_AutoHammerBlockRearm = false;
+}
+
+// 自动切锤的「附近有没有人」判定半径，单位是世界坐标（32 = 1 格）
+// 0 表示不看距离，附近有人就切（实际就是整张图都算）
+static bool AutoHammerSomeoneNearby(const CGameClient *pGameClient, int *pFoundId, int *pFoundDist)
+{
+	*pFoundId = -1;
+	*pFoundDist = -1;
+
+	const int LocalId = pGameClient->m_Snap.m_LocalClientId;
+	const bool MySolo = LocalId >= 0 && LocalId < MAX_CLIENTS && pGameClient->m_aClients[LocalId].m_Solo;
+	// 自己在 solo 区域里：这块地方只有自己，外面的人打不到、也看不见，一律不算
+	if(MySolo)
+		return false;
+
+	if(g_Config.m_ClAutoSwitchHammerRange <= 0)
+	{
+		// 0 = 不限距离
+		for(int i = 0; i < MAX_CLIENTS; i++)
+		{
+			if(i == LocalId)
+				continue;
+			const auto &Client = pGameClient->m_aClients[i];
+			if(!Client.m_Active || Client.m_Solo != MySolo)
+				continue;
+			*pFoundId = i;
+			*pFoundDist = 0;
+			return true;
+		}
+		return false;
+	}
+
+	const float Range = (float)g_Config.m_ClAutoSwitchHammerRange;
+	const vec2 MePos = pGameClient->m_LocalCharacterPos;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		if(i == LocalId)
+			continue;
+		const auto &Client = pGameClient->m_aClients[i];
+		if(!Client.m_Active)
+			continue;
+		// 对方在 solo 区域里（和你不在同一块地方）：隔着一层，锤不到
+		if(Client.m_Solo != MySolo)
+			continue;
+		const float Dist = distance(Client.m_RenderPos, MePos);
+		if(Dist <= Range)
+		{
+			*pFoundId = i;
+			*pFoundDist = (int)Dist;
+			return true;
+		}
+	}
+	return false;
+}
+
+// 自动切锤：手里拿着别的武器按左键 -> 切到锤子锤一下，再切回原来那把武器。
+// 返回 true 表示这一 tick 的输入被本功能接管，必须发包（否则服务器收不到切枪请求）。
+//
+// 为什么不能"同一 tick 切锤 + 开火"：
+// 服务器 CCharacter::HandleWeaponSwitch() 判断要不要切用的是 m_LatestInput，
+// 但真正取的武器号是 m_Input（上一 tick 已经应用的输入）。也就是说这 tick 才写进来的
+// m_WantedWeapon 要等下一个包才会被用上，同一 tick 开火的还是原来那把枪。
+//
+// 所以流程按 tick 固定排程，不再等快照/预测回报（那是要等一个 RTT 的，手感会拖）：
+//   第 1 tick：只请求切锤，压掉开火
+//   第 2 tick：仍然请求切锤 + 开火 -> 服务器在这 tick 才把锤子换上，同一 tick 就把这一锤挥出去
+//   之后若干 tick：请求回切原武器，前两 tick 压着开火，避免枪刚到手就走火
+// 全程用固定 tick 计数收尾，所以连点也不会因为状态判断漏掉"回切"这一步。
+static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput *pInput, bool FireKeyDown, int SnapWeapon, int PredWeapon)
+{
+	(void)PredWeapon; // 走固定 tick 排程后不再需要预测武器的回报
+
+	const int RawFire = pInput->m_Fire;
+	const int RawWant = pInput->m_WantedWeapon;
+
+	if(!g_Config.m_ClAutoSwitchHammer || SnapWeapon < 0)
+	{
+		ResetAutoHammerSwitch();
+		return false;
+	}
+
+	// 玩家自己的动作优先：引擎把按键直接写进 m_Fire，所以「原始值 != 我们自己上次写的值」
+	// 就说明是玩家动了手（松手事件丢失时也不会卡住）。
+	bool UserFire = FireKeyDown;
+	if(s_AutoHammerWrittenFire >= 0 && RawFire != s_AutoHammerWrittenFire)
+		UserFire = (RawFire & 1) != 0;
+
+	if(s_AutoHammerState != 0 && RawWant != 0 && RawWant != s_AutoHammerWrittenWant)
+	{
+		// 玩家自己按了数字键切武器：立刻让路
+		AutoHammerLog("user weapon %d cancel", RawWant - 1, 0);
+		ResetAutoHammerSwitch();
+		return false;
+	}
+
+	// 松开左键就解除「不许重触发」的锁
+	if(!UserFire)
+		s_AutoHammerBlockRearm = false;
+
+	const int State = s_AutoHammerState;
+
+	if(State == 0)
+	{
+		int FoundId = -1;
+		int FoundDist = -1;
+		const bool SomeoneNearby = AutoHammerSomeoneNearby(pGameClient, &FoundId, &FoundDist);
+		if(UserFire && !s_AutoHammerBlockRearm && SnapWeapon != WEAPON_HAMMER && SnapWeapon != WEAPON_NINJA && SomeoneNearby)
+		{
+			s_AutoHammerRestoreWeapon = SnapWeapon;
+			s_AutoHammerState = 1;
+			s_AutoHammerWaitTicks = 0;
+			AutoHammerLog("arm restore=%d near_id=%d dist=%d", s_AutoHammerRestoreWeapon, FoundId, FoundDist);
+		}
+	}
+	else if(State == 3)
+	{
+		// 回切阶段还没走完又按了左键：直接重开一轮（人还在锤子上就立刻补下一锤）
+		if(UserFire && !s_AutoHammerBlockRearm && s_AutoHammerWaitTicks >= 2)
+		{
+			s_AutoHammerState = 1;
+			s_AutoHammerWaitTicks = 0;
+		}
+	}
+
+	int EmitState = s_AutoHammerState;
+	if(State == 2)
+		EmitState = 2; // 状态 2 的收尾放在写完输入之后
+
+	switch(EmitState)
+	{
+	case 1:
+		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
+		pInput->m_Fire &= ~1; // 还拿着枪，绝不开火
+		break;
+	case 2:
+		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
+		pInput->m_Fire = (pInput->m_Fire & ~1) | 1; // 干净的偶数 -> 奇数跳变，正好在这一刻挥锤
+		break;
+	case 3:
+		if(s_AutoHammerRestoreWeapon >= 0)
+			pInput->m_WantedWeapon = s_AutoHammerRestoreWeapon + 1;
+		// 前两 tick 压着开火：枪刚切回来的瞬间按下就变成走火了
+		if(s_AutoHammerWaitTicks <= 2)
+			pInput->m_Fire &= ~1;
+		else if(UserFire)
+			pInput->m_Fire |= 1;
+		else
+			pInput->m_Fire &= ~1;
+		break;
+	default:
+		// 空闲：把自己留下的切枪请求清掉，免得残留的 m_WantedWeapon 一直拽着切枪
+		if(s_AutoHammerWrittenWant > 0 || s_AutoHammerWrittenFire > 0)
+		{
+			pInput->m_WantedWeapon = 0;
+			pInput->m_Fire &= ~1;
+			s_AutoHammerWrittenFire = -1;
+			s_AutoHammerWrittenWant = -1;
+			g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+			return true;
+		}
+		s_AutoHammerWrittenFire = -1;
+		s_AutoHammerWrittenWant = -1;
+		g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+		return false;
+	}
+
+	// 写完输入再推进状态，等于每个阶段正好占一个 tick
+	if(EmitState == 1)
+	{
+		s_AutoHammerState = 2;
+		s_AutoHammerWaitTicks = 0;
+	}
+	else if(State == 2)
+	{
+		// 这一锤已经挥出去了：开始回切。还按着的话先上锁，等松手再按才会再切锤
+		s_AutoHammerState = 3;
+		s_AutoHammerWaitTicks = 0;
+		s_AutoHammerBlockRearm = UserFire;
+	}
+	else if(EmitState == 3)
+	{
+		s_AutoHammerWaitTicks++;
+		// 服务器那边换武器要走两个包，所以至少压 3 tick 再把开火权还回去；
+		// 快照确认已经回到原武器就提前收，收不掉也最多等 20 tick，不会粘在锤子上
+		if((SnapWeapon == s_AutoHammerRestoreWeapon && s_AutoHammerWaitTicks >= 3) || s_AutoHammerWaitTicks > 20)
+		{
+			AutoHammerLog("restore done cur=%d want=%d", SnapWeapon, s_AutoHammerRestoreWeapon);
+			s_AutoHammerState = 0;
+			s_AutoHammerRestoreWeapon = -1;
+		}
+	}
+
+	s_AutoHammerWrittenFire = pInput->m_Fire;
+	s_AutoHammerWrittenWant = pInput->m_WantedWeapon;
+	g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+	return true;
+}
+CControls::CControls()
+{
+	mem_zero(&m_aLastData, sizeof(m_aLastData));
+	std::fill(std::begin(m_aMouseOnAction), std::end(m_aMouseOnAction), false);
+	std::fill(std::begin(m_aMousePos), std::end(m_aMousePos), vec2(0.0f, 0.0f));
+	std::fill(std::begin(m_aMousePosOnAction), std::end(m_aMousePosOnAction), vec2(0.0f, 0.0f));
+	std::fill(std::begin(m_aTargetPos), std::end(m_aTargetPos), vec2(0.0f, 0.0f));
+	std::fill(std::begin(m_aMouseInputType), std::end(m_aMouseInputType), EMouseInputType::ABSOLUTE);
+}
+
+void CControls::OnReset()
+{
+	ResetInput(0);
+	ResetInput(1);
+
+	std::fill(std::begin(m_aAmmoCount), std::end(m_aAmmoCount), 0);
+
+	m_LastSendTime = 0;
+
+	ResetAutoHammerSwitch();
+}
+
+void CControls::ResetInput(int Dummy)
+{
+	m_aLastData[Dummy].m_Direction = 0;
+	// simulate releasing the fire button
+	if((m_aLastData[Dummy].m_Fire & 1) != 0)
+		m_aLastData[Dummy].m_Fire++;
+	m_aLastData[Dummy].m_Fire &= INPUT_STATE_MASK;
+	m_aLastData[Dummy].m_Jump = 0;
+	m_aInputData[Dummy] = m_aLastData[Dummy];
+
+	m_aInputDirectionLeft[Dummy] = 0;
+	m_aInputDirectionRight[Dummy] = 0;
+}
+
+void CControls::OnPlayerDeath()
+{
+	std::fill(std::begin(m_aAmmoCount), std::end(m_aAmmoCount), 0);
+	ResetAutoHammerSwitch();
+}
+
+struct CInputState
+{
+	CControls *m_pControls;
+	int *m_apVariables[NUM_DUMMIES];
+	bool m_IsMouseAction;
+};
+
+void CControls::ConKeyInputState(IConsole::IResult *pResult, void *pUserData)
+{
+	CInputState *pState = (CInputState *)pUserData;
+
+	if(pState->m_pControls->GameClient()->m_GameInfo.m_BugDDRaceInput && pState->m_pControls->GameClient()->m_Snap.m_SpecInfo.m_Active)
+		return;
+
+	const int Stroke = pResult->GetInteger(0);
+	*pState->m_apVariables[g_Config.m_ClDummy] = Stroke;
+
+	if(Stroke != 0 && pState->m_IsMouseAction && g_Config.m_ClSubTickAiming && pState->m_pControls->GameClient()->m_Binds.m_HandlingNewBind)
+		pState->m_pControls->m_aMouseOnAction[g_Config.m_ClDummy] = true;
+}
+
+void CControls::ConKeyInputCounter(IConsole::IResult *pResult, void *pUserData)
+{
+	CInputState *pState = (CInputState *)pUserData;
+
+	if((pState->m_pControls->GameClient()->m_GameInfo.m_BugDDRaceInput && pState->m_pControls->GameClient()->m_Snap.m_SpecInfo.m_Active) || pState->m_pControls->GameClient()->m_Spectator.IsActive())
+		return;
+
+	int *pVariable = pState->m_apVariables[g_Config.m_ClDummy];
+	const int Stroke = pResult->GetInteger(0);
+	if(((*pVariable) & 1) != Stroke)
+	{
+		(*pVariable)++;
+		if(Stroke != 0 && pState->m_IsMouseAction && g_Config.m_ClSubTickAiming && pState->m_pControls->GameClient()->m_Binds.m_HandlingNewBind)
+			pState->m_pControls->m_aMouseOnAction[g_Config.m_ClDummy] = true;
+	}
+	*pVariable &= INPUT_STATE_MASK;
+}
+
+
+void CControls::ConKeyFire(IConsole::IResult *pResult, void *pUserData)
+{
+	CInputState *pState = (CInputState *)pUserData;
+	int *pVariable = pState->m_apVariables[g_Config.m_ClDummy];
+	const int Stroke = pResult->GetInteger(0);
+	const bool bPress = Stroke != 0 && ((*pVariable) & 1) != Stroke;
+	// 自动切锤要的是"手指真的按着"的状态，而不是 m_Fire（那个会被本功能自己改写）
+	g_AutoHammerFireDown[g_Config.m_ClDummy] = Stroke != 0;
+	ConKeyInputCounter(pResult, pUserData);
+}
+
+struct CInputSet
+{
+	CControls *m_pControls;
+	int *m_apVariables[NUM_DUMMIES];
+	int m_Value;
+};
+
+void CControls::ConKeyInputSet(IConsole::IResult *pResult, void *pUserData)
+{
+	CInputSet *pSet = (CInputSet *)pUserData;
+	if(pResult->GetInteger(0))
+	{
+		*pSet->m_apVariables[g_Config.m_ClDummy] = pSet->m_Value;
+	}
+}
+
+void CControls::ConKeyInputNextPrevWeapon(IConsole::IResult *pResult, void *pUserData)
+{
+	CInputSet *pSet = (CInputSet *)pUserData;
+	ConKeyInputCounter(pResult, pSet);
+	pSet->m_pControls->m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = 0;
+}
+
+void CControls::OnConsoleInit()
+{
+	// game commands
+	{
+		static CInputState s_State = {this, {&m_aInputDirectionLeft[0], &m_aInputDirectionLeft[1]}, false};
+		Console()->Register("+left", "", CFGFLAG_CLIENT, ConKeyInputState, &s_State, "Move left");
+	}
+	{
+		static CInputState s_State = {this, {&m_aInputDirectionRight[0], &m_aInputDirectionRight[1]}, false};
+		Console()->Register("+right", "", CFGFLAG_CLIENT, ConKeyInputState, &s_State, "Move right");
+	}
+	{
+		static CInputState s_State = {this, {&m_aInputData[0].m_Jump, &m_aInputData[1].m_Jump}, false};
+		Console()->Register("+jump", "", CFGFLAG_CLIENT, ConKeyInputState, &s_State, "Jump");
+	}
+	{
+		static CInputState s_State = {this, {&m_aInputData[0].m_Hook, &m_aInputData[1].m_Hook}, true};
+		Console()->Register("+hook", "", CFGFLAG_CLIENT, ConKeyInputState, &s_State, "Hook");
+	}
+	{
+		static CInputState s_State = {this, {&m_aInputData[0].m_Fire, &m_aInputData[1].m_Fire}, true};
+		Console()->Register("+fire", "", CFGFLAG_CLIENT, ConKeyFire, &s_State, "Fire");
+	}
+	{
+		static CInputState s_State = {this, {&m_aShowHookColl[0], &m_aShowHookColl[1]}, false};
+		Console()->Register("+showhookcoll", "", CFGFLAG_CLIENT, ConKeyInputState, &s_State, "Show Hook Collision");
+	}
+
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_WantedWeapon, &m_aInputData[1].m_WantedWeapon}, 1};
+		Console()->Register("+weapon1", "", CFGFLAG_CLIENT, ConKeyInputSet, &s_Set, "Switch to hammer");
+	}
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_WantedWeapon, &m_aInputData[1].m_WantedWeapon}, 2};
+		Console()->Register("+weapon2", "", CFGFLAG_CLIENT, ConKeyInputSet, &s_Set, "Switch to gun");
+	}
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_WantedWeapon, &m_aInputData[1].m_WantedWeapon}, 3};
+		Console()->Register("+weapon3", "", CFGFLAG_CLIENT, ConKeyInputSet, &s_Set, "Switch to shotgun");
+	}
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_WantedWeapon, &m_aInputData[1].m_WantedWeapon}, 4};
+		Console()->Register("+weapon4", "", CFGFLAG_CLIENT, ConKeyInputSet, &s_Set, "Switch to grenade");
+	}
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_WantedWeapon, &m_aInputData[1].m_WantedWeapon}, 5};
+		Console()->Register("+weapon5", "", CFGFLAG_CLIENT, ConKeyInputSet, &s_Set, "Switch to laser");
+	}
+
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_NextWeapon, &m_aInputData[1].m_NextWeapon}, 0};
+		Console()->Register("+nextweapon", "", CFGFLAG_CLIENT, ConKeyInputNextPrevWeapon, &s_Set, "Switch to next weapon");
+	}
+	{
+		static CInputSet s_Set = {this, {&m_aInputData[0].m_PrevWeapon, &m_aInputData[1].m_PrevWeapon}, 0};
+		Console()->Register("+prevweapon", "", CFGFLAG_CLIENT, ConKeyInputNextPrevWeapon, &s_Set, "Switch to previous weapon");
+	}
+
+	Console()->Register("tp_to_cursor", "", CFGFLAG_CLIENT, ConTpToCursor, this, "Practice: teleport yourself to your cursor");
+	Console()->Register("tp_dummy_to_cursor", "", CFGFLAG_CLIENT, ConTpDummyToCursor, this, "Practice: teleport the other tee to your cursor");
+}
+
+void CControls::ConTpToCursor(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	if(pSelf->Client()->State() != IClient::STATE_ONLINE)
+		return;
+
+	pSelf->SendPracticeTeleportToCursor(g_Config.m_ClDummy ? IClient::CONN_DUMMY : IClient::CONN_MAIN);
+}
+
+void CControls::ConTpDummyToCursor(IConsole::IResult *pResult, void *pUserData)
+{
+	CControls *pSelf = (CControls *)pUserData;
+	if(pSelf->Client()->State() != IClient::STATE_ONLINE)
+		return;
+
+	if(!pSelf->Client()->DummyConnected())
+	{
+		pSelf->GameClient()->Echo(Localize("Dummy is not connected"));
+		return;
+	}
+
+	// Send on the inactive connection; the server only teleports the sender.
+	pSelf->SendPracticeTeleportToCursor(g_Config.m_ClDummy ? IClient::CONN_MAIN : IClient::CONN_DUMMY);
+}
+
+vec2 CControls::CursorWorldPos() const
+{
+	const vec2 Center = GameClient()->m_Camera.m_Center;
+	const vec2 TargetPos = m_aTargetPos[g_Config.m_ClDummy];
+	return Center + (TargetPos - Center) * GameClient()->m_Camera.m_Zoom;
+}
+
+void CControls::SendPracticeTeleportToCursor(int Conn)
+{
+	const vec2 CursorPos = CursorWorldPos();
+	CNetMsg_Cl_PracticeTeleport Msg;
+	Msg.m_X = round_to_int(CursorPos.x);
+	Msg.m_Y = round_to_int(CursorPos.y);
+	Client()->SendPackMsg(Conn, &Msg, MSGFLAG_VITAL);
+}
+
+void CControls::OnMessage(int Msg, void *pRawMsg)
+{
+	if(Msg == NETMSGTYPE_SV_WEAPONPICKUP)
+	{
+		CNetMsg_Sv_WeaponPickup *pMsg = (CNetMsg_Sv_WeaponPickup *)pRawMsg;
+		if(g_Config.m_ClAutoswitchWeapons)
+			m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = pMsg->m_Weapon + 1;
+		// We don't really know ammo count, until we'll switch to that weapon, but any non-zero count will suffice here
+		m_aAmmoCount[std::max(0, pMsg->m_Weapon % NUM_WEAPONS)] = 10;
+	}
+}
+
+bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
+{
+	m_MirrorOk = false;
+	m_MirrorTarget = -1;
+	m_MirrorFail = 1;
+	m_MirrorDelay = g_Config.m_ClActionMirrorDelay;
+
+	if(!g_Config.m_ClPlayerSyncMaster || !g_Config.m_ClActionMirror ||
+		g_Config.m_ClPlayerSyncName[0] == '\0')
+		return false;
+
+	const int LocalId = GameClient()->m_Snap.m_LocalClientId;
+	if(LocalId < 0)
+		return false;
+
+	// find the selected player
+	int TargetId = -1;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		const CGameClient::CClientData &ClientData = GameClient()->m_aClients[i];
+		if(!ClientData.m_Active || i == LocalId)
+			continue;
+		if(str_comp_nocase(ClientData.m_aName, g_Config.m_ClPlayerSyncName) != 0)
+			continue;
+		TargetId = i;
+		break;
+	}
+	m_MirrorTarget = TargetId;
+	m_MirrorFail = 2;
+	if(TargetId < 0)
+		return false;
+
+	// 需要快照里有目标玩家的角色数据
+	const auto &Char = GameClient()->m_Snap.m_aCharacters[TargetId];
+	m_MirrorFail = 3;
+	if(!Char.m_Active)
+		return false;
+
+	// 目标换了就重置状态跟踪
+	static int s_LastTargetId = -1;
+	static int s_LastAttackTick = -1;
+	static int s_LastJumpedTotal = -1;
+	static float s_LastVelY = 0.0f;
+	static bool s_HasJumpSample = false;
+	static int s_JumpUntilTick = -1;
+	static int s_FirePressTick = -1000;
+
+	// 镜像延迟用：缓存目标最近若干个 tick 的状态。
+	// 服务器快照本身有延迟，镜像再叠加一层，动作总是慢半拍；反过来如果预测超前，
+	// 也可能"抢跑"。这个旋钮让你手动对齐到最舒服的位置。
+	struct SMirrorState
+	{
+		int m_Tick;
+		int m_Direction;
+		int m_Jumped;
+		int m_JumpedTotal;
+		int m_VelY;
+		int m_HookState;
+		int m_AttackTick;
+		int m_Weapon;
+		int m_TargetX;
+		int m_TargetY;
+		bool m_HasExtended;
+	};
+	static constexpr int MIRROR_HISTORY = 16;
+	static SMirrorState s_aHistory[MIRROR_HISTORY];
+
+	if(s_LastTargetId != TargetId)
+	{
+		s_LastTargetId = TargetId;
+		s_LastAttackTick = -1;
+		s_LastJumpedTotal = -1;
+		s_LastVelY = 0.0f;
+		s_HasJumpSample = false;
+		s_JumpUntilTick = -1;
+		s_FirePressTick = -1000;
+		for(auto &State : s_aHistory)
+			State.m_Tick = -1;
+	}
+
+	const int CurTick = Client()->GameTick(g_Config.m_ClDummy);
+	{
+		// 服务器快照可能在同一 GameTick 中途到达。以前只在 tick 变化时采样一次，
+		// 新快照要等下一个 tick 才进历史，白白多 20ms；现在每次调用都刷新当前
+		// tick 的槽位，让 action_mirror_delay=0 时立刻用上最新状态。
+		// 历史槽位仍是每 tick 一个，delay>0 时回看旧槽位的行为不变。
+		SMirrorState &Slot = s_aHistory[((CurTick % MIRROR_HISTORY) + MIRROR_HISTORY) % MIRROR_HISTORY];
+		Slot.m_Tick = CurTick;
+		Slot.m_Direction = Char.m_Cur.m_Direction;
+		Slot.m_Jumped = Char.m_Cur.m_Jumped;
+		// m_JumpedTotal 在扩展数据里（0.6 的 CNetObj_Character 没有这个字段）
+		Slot.m_JumpedTotal = Char.m_HasExtendedData ? Char.m_ExtendedData.m_JumpedTotal : -1;
+		Slot.m_VelY = Char.m_Cur.m_VelY;
+		Slot.m_HookState = Char.m_Cur.m_HookState;
+		Slot.m_AttackTick = Char.m_Cur.m_AttackTick;
+		Slot.m_Weapon = Char.m_Cur.m_Weapon;
+		Slot.m_HasExtended = Char.m_HasExtendedData;
+		Slot.m_TargetX = Char.m_HasExtendedData ? Char.m_ExtendedData.m_TargetX : 0;
+		Slot.m_TargetY = Char.m_HasExtendedData ? Char.m_ExtendedData.m_TargetY : 0;
+	}
+
+	// 取延迟后的那一帧。历史没命中时（刚切目标、tick 回滚）退回最新值，
+	// 而不是直接返回 false —— 中断一帧就会把输入清一次，看起来像闪一下。
+	const int Delay = std::clamp(g_Config.m_ClActionMirrorDelay, 0, MIRROR_HISTORY - 1);
+	const int WantTick = CurTick - Delay;
+	const SMirrorState *pState = &s_aHistory[((WantTick % MIRROR_HISTORY) + MIRROR_HISTORY) % MIRROR_HISTORY];
+	if(pState->m_Tick != WantTick)
+	{
+		pState = &s_aHistory[((CurTick % MIRROR_HISTORY) + MIRROR_HISTORY) % MIRROR_HISTORY];
+		m_MirrorFail = 4;
+		if(pState->m_Tick != CurTick)
+			return false;
+	}
+	const SMirrorState &State = *pState;
+
+	CNetObj_PlayerInput Input = m_aInputData[g_Config.m_ClDummy];
+
+	// ---- 移动方向：直接从快照读 ----
+	if(g_Config.m_ClActionMirrorMove)
+		Input.m_Direction = State.m_Direction;
+
+	// ---- 跳跃 ----
+	// 用 m_JumpedTotal 的增量来检测"跳了一次"，然后发一个 2 tick 的短脉冲。
+	// 为什么不直接照抄 m_Jumped & 1：
+	//   对方按住跳跃时那个位一直是 1，我们也一直按住，结果只跳一次（跳跃本身是边沿触发）；
+	//   而 m_JumpedTotal 每跳一次就 +1，落地后归零 —— 增量能准确对应"他又跳了一下"。
+	if(g_Config.m_ClActionMirrorJump)
+	{
+		const float VelY = State.m_VelY / 256.0f;
+		bool DidJump = false;
+
+		if(s_HasJumpSample)
+		{
+			// 空中跳：m_JumpedTotal 会 +1
+			if(State.m_JumpedTotal > s_LastJumpedTotal && s_LastJumpedTotal >= 0)
+				DidJump = true;
+			// 地面跳：m_JumpedTotal 被【归零】（不是 +1），所以上面那条永远抓不到第一段跳。
+			// 改用 y 速度突变来判断：跳跃瞬间 m_Vel.y 会被设成 -GroundJumpImpulse（约 -13）。
+			else if(s_LastVelY > -1.0f && VelY < -6.0f)
+				DidJump = true;
+		}
+
+		if(DidJump)
+			s_JumpUntilTick = CurTick + 2;
+
+		s_LastJumpedTotal = State.m_JumpedTotal;
+		s_LastVelY = VelY;
+		s_HasJumpSample = true;
+
+		Input.m_Jump = (CurTick <= s_JumpUntilTick) ? 1 : 0;
+	}
+
+	// ---- 钩子：m_HookState >= HOOK_FLYING(4) 表示钩子键按着 ----
+	// 状态：-1=收回, 0=空闲, 1=开始收回, 3=收回结束, 4=飞行中, 5=钩住
+	// 同样必须每帧写：4→5 的切换如果只做边沿检测，钩住那一帧会把 m_Hook 落回 0，直接断钩。
+	if(g_Config.m_ClActionMirrorHook)
+		Input.m_Hook = (State.m_HookState >= 4) ? 1 : 0;
+
+	// ---- 开火 ----
+	// m_Fire 是 0~63 的计数器，服务器看奇偶：奇数 = 这一 tick 请求开火（受射速限制）。
+	// 只 +1 一次的话，下一帧就回落到偶数，所以只开一枪。
+	// 改成"检测到开火后保持奇数 8 tick"：单发武器（锤子 250ms）只挥一次，
+	// 连发武器（手枪 125ms）能连上。
+	if(g_Config.m_ClActionMirrorFire)
+	{
+		if(s_LastAttackTick < 0)
+			s_LastAttackTick = State.m_AttackTick;
+		else if(State.m_AttackTick != s_LastAttackTick)
+		{
+			s_LastAttackTick = State.m_AttackTick;
+			s_FirePressTick = CurTick;
+		}
+
+		// 服务器判定开火有两条路：
+		//   1. CountInput(上一次, 这一次).m_Presses —— 需要 m_Fire 从偶数跳到奇数
+		//      （锤子这类非 FullAuto 武器【只认这条】）
+		//   2. FullAuto && (m_Fire & 1) —— 只要一直是奇数就会按射速连发（手枪、激光等）
+		//
+		// 两种情况要区别对待，否则锤子的节奏会跟着保持时长走，和对方对不上：
+		//   锤子：只制造一次干净的 0→1 跳变，攻击次数严格等于 m_AttackTick 变化次数。
+		//   其它：保持奇数一段时间，让 FullAuto 按自己的射速连发。
+		// 按住窗口：锤子 3 tick、其它武器 9 tick（与之前一致）。
+		// 以前固定先松开一 tick 再按，为的是保证 m_Fire 从偶数跳到奇数。
+		// 但脉冲结束后本来就会把 m_Fire 清成偶数，两次攻击之间并不需要这一 tick；
+		// 只有上一发还没松手（奇数）时才真的需要。常见情况直接按下，省掉固定 20ms，
+		// 连续快速攻击仍保留松手保护，不会让「只开一枪」的 bug 复发。
+		const int HoldTicks = (State.m_Weapon == WEAPON_HAMMER) ? 3 : 9;
+		if(CurTick >= s_FirePressTick && CurTick <= s_FirePressTick + HoldTicks)
+		{
+			if(CurTick == s_FirePressTick && (Input.m_Fire & 1))
+				Input.m_Fire &= ~1;
+			else
+				Input.m_Fire |= 1;
+		}
+		else
+			Input.m_Fire &= ~1;
+	}
+
+	// ---- 武器选择：从快照读当前武器 ----
+	if(g_Config.m_ClActionMirrorWeapon)
+	{
+		if(State.m_Weapon >= 0 && State.m_Weapon < NUM_WEAPONS)
+			Input.m_WantedWeapon = State.m_Weapon + 1;
+	}
+
+	// ---- 瞄准方向：镜像"方向"而不是绝对坐标 ----
+	// 扩展数据里的 m_TargetX/Y 是对方鼠标相对其自身角色的偏移量
+	// (服务器端只是把 m_Core.m_Input.m_TargetX/Y 原样转发)，
+	// 所以直接取这个向量的方向即可，不需要减掉对方的位置。
+	if(g_Config.m_ClActionMirrorAim && State.m_HasExtended)
+	{
+		const vec2 TargetMouse = vec2(State.m_TargetX, State.m_TargetY);
+		const float DirLen = length(TargetMouse);
+		if(DirLen > 1.0f)
+		{
+			const vec2 Dir = TargetMouse / DirLen;
+			// 我们自己的 m_TargetX/Y 同样是相对自身角色的偏移量
+			// (服务器按 normalize(m_TargetX, m_TargetY) 求方向)，
+			// 距离只影响灵敏度不影响角度，取一个固定值即可。
+			const float MirrorMouseDistance = 400.0f;
+			Input.m_TargetX = (int)(Dir.x * MirrorMouseDistance);
+			Input.m_TargetY = (int)(Dir.y * MirrorMouseDistance);
+		}
+	}
+
+	m_MirrorOk = true;
+	m_MirrorFail = 0;
+	m_MirrorOutDir = Input.m_Direction;
+	m_MirrorOutJump = Input.m_Jump;
+	m_MirrorOutHook = Input.m_Hook;
+	m_MirrorOutFire = Input.m_Fire;
+	m_MirrorSrcJumped = State.m_Jumped;
+	m_MirrorSrcHookState = State.m_HookState;
+	m_MirrorSrcAttackTick = State.m_AttackTick;
+
+	*pInput = Input;
+	return true;
+}
+
+
+
+int CControls::SnapInput(int *pData)
+{
+	// update player state
+	if(g_MusicPlayerActive)
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags = PLAYERFLAG_IN_MENU;
+	else if(GameClient()->m_Chat.IsActive())
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags = PLAYERFLAG_CHATTING;
+	else if(GameClient()->m_Menus.IsActive())
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags = PLAYERFLAG_IN_MENU;
+	else
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags = PLAYERFLAG_PLAYING;
+
+	if(GameClient()->m_Scoreboard.IsActive())
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_SCOREBOARD;
+
+	if(Client()->ServerCapAnyPlayerFlag() && GameClient()->m_Controls.m_aShowHookColl[g_Config.m_ClDummy])
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_AIM;
+
+	if(Client()->ServerCapAnyPlayerFlag() && GameClient()->m_Camera.CamType() == CCamera::CAMTYPE_SPEC)
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_SPEC_CAM;
+
+	switch(m_aMouseInputType[g_Config.m_ClDummy])
+	{
+	case CControls::EMouseInputType::AUTOMATED:
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_INPUT_ABSOLUTE;
+		break;
+	case CControls::EMouseInputType::ABSOLUTE:
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_INPUT_ABSOLUTE | PLAYERFLAG_INPUT_MANUAL;
+		break;
+	case CControls::EMouseInputType::RELATIVE:
+		m_aInputData[g_Config.m_ClDummy].m_PlayerFlags |= PLAYERFLAG_INPUT_MANUAL;
+		break;
+	}
+
+	bool Send = m_aLastData[g_Config.m_ClDummy].m_PlayerFlags != m_aInputData[g_Config.m_ClDummy].m_PlayerFlags;
+
+	m_aLastData[g_Config.m_ClDummy].m_PlayerFlags = m_aInputData[g_Config.m_ClDummy].m_PlayerFlags;
+
+	// we freeze the input if chat or menu is activated
+	if(!(m_aInputData[g_Config.m_ClDummy].m_PlayerFlags & PLAYERFLAG_PLAYING))
+	{
+		if(!GameClient()->m_GameInfo.m_BugDDRaceInput)
+			ResetInput(g_Config.m_ClDummy);
+
+		// 音乐播放器展开时直接清掉开火，避免点按钮误触发开枪
+		if(g_MusicPlayerActive)
+		{
+			m_aInputData[g_Config.m_ClDummy].m_Fire = 0;
+			m_aLastData[g_Config.m_ClDummy].m_Fire = 0;
+		}
+
+		mem_copy(pData, &m_aInputData[g_Config.m_ClDummy], sizeof(m_aInputData[0]));
+
+		// set the target anyway though so that we can keep seeing our surroundings,
+		// even if chat or menu are activated
+		m_aInputData[g_Config.m_ClDummy].m_TargetX = (int)m_aMousePos[g_Config.m_ClDummy].x;
+		m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)m_aMousePos[g_Config.m_ClDummy].y;
+
+		// send once a second just to be sure
+		Send = Send || time_get() > m_LastSendTime + time_freq();
+	}
+	else
+	{
+		m_aInputData[g_Config.m_ClDummy].m_TargetX = (int)m_aMousePos[g_Config.m_ClDummy].x;
+		m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)m_aMousePos[g_Config.m_ClDummy].y;
+
+		if(g_Config.m_ClSubTickAiming && m_aMousePosOnAction[g_Config.m_ClDummy] != vec2(0.0f, 0.0f))
+		{
+			m_aInputData[g_Config.m_ClDummy].m_TargetX = (int)m_aMousePosOnAction[g_Config.m_ClDummy].x;
+			m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)m_aMousePosOnAction[g_Config.m_ClDummy].y;
+			m_aMousePosOnAction[g_Config.m_ClDummy] = vec2(0.0f, 0.0f);
+		}
+
+		if(!m_aInputData[g_Config.m_ClDummy].m_TargetX && !m_aInputData[g_Config.m_ClDummy].m_TargetY)
+		{
+			m_aInputData[g_Config.m_ClDummy].m_TargetX = 1;
+			m_aMousePos[g_Config.m_ClDummy].x = 1;
+		}
+
+		// set direction
+		m_aInputData[g_Config.m_ClDummy].m_Direction = 0;
+		if(m_aInputDirectionLeft[g_Config.m_ClDummy] && !m_aInputDirectionRight[g_Config.m_ClDummy])
+			m_aInputData[g_Config.m_ClDummy].m_Direction = -1;
+		if(!m_aInputDirectionLeft[g_Config.m_ClDummy] && m_aInputDirectionRight[g_Config.m_ClDummy])
+			m_aInputData[g_Config.m_ClDummy].m_Direction = 1;
+
+		// dummy copy moves
+		if(g_Config.m_ClDummyCopyMoves)
+		{
+			CNetObj_PlayerInput *pDummyInput = &GameClient()->m_DummyInput;
+
+			// Don't copy any input to dummy when spectating others
+			if(!GameClient()->m_Snap.m_SpecInfo.m_Active || GameClient()->m_Snap.m_SpecInfo.m_SpectatorId < 0)
+			{
+				pDummyInput->m_Direction = m_aInputData[g_Config.m_ClDummy].m_Direction;
+				pDummyInput->m_Hook = m_aInputData[g_Config.m_ClDummy].m_Hook;
+				pDummyInput->m_Jump = m_aInputData[g_Config.m_ClDummy].m_Jump;
+				pDummyInput->m_PlayerFlags = m_aInputData[g_Config.m_ClDummy].m_PlayerFlags;
+				pDummyInput->m_TargetX = m_aInputData[g_Config.m_ClDummy].m_TargetX;
+				pDummyInput->m_TargetY = m_aInputData[g_Config.m_ClDummy].m_TargetY;
+				pDummyInput->m_WantedWeapon = m_aInputData[g_Config.m_ClDummy].m_WantedWeapon;
+
+				if(!g_Config.m_ClDummyControl)
+					pDummyInput->m_Fire += m_aInputData[g_Config.m_ClDummy].m_Fire - m_aLastData[g_Config.m_ClDummy].m_Fire;
+
+				pDummyInput->m_NextWeapon += m_aInputData[g_Config.m_ClDummy].m_NextWeapon - m_aLastData[g_Config.m_ClDummy].m_NextWeapon;
+				pDummyInput->m_PrevWeapon += m_aInputData[g_Config.m_ClDummy].m_PrevWeapon - m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
+			}
+
+			m_aInputData[!g_Config.m_ClDummy] = *pDummyInput;
+		}
+
+		if(g_Config.m_ClDummyControl)
+		{
+			CNetObj_PlayerInput *pDummyInput = &GameClient()->m_DummyInput;
+			pDummyInput->m_Jump = g_Config.m_ClDummyJump;
+
+			if(g_Config.m_ClDummyFire)
+				pDummyInput->m_Fire = g_Config.m_ClDummyFire;
+			else if((pDummyInput->m_Fire & 1) != 0)
+				pDummyInput->m_Fire++;
+
+			pDummyInput->m_Hook = g_Config.m_ClDummyHook;
+			m_aInputData[!g_Config.m_ClDummy] = *pDummyInput;
+		}
+
+		// stress testing
+		if(g_Config.m_DbgStress)
+		{
+			float t = Client()->LocalTime();
+			mem_zero(&m_aInputData[g_Config.m_ClDummy], sizeof(m_aInputData[0]));
+
+			m_aInputData[g_Config.m_ClDummy].m_Direction = ((int)t / 2) & 1;
+			m_aInputData[g_Config.m_ClDummy].m_Jump = ((int)t);
+			m_aInputData[g_Config.m_ClDummy].m_Fire = ((int)(t * 10));
+			m_aInputData[g_Config.m_ClDummy].m_Hook = ((int)(t * 2)) & 1;
+			m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = ((int)t) % NUM_WEAPONS;
+			m_aInputData[g_Config.m_ClDummy].m_TargetX = (int)(std::sin(t * 3) * 100.0f);
+			m_aInputData[g_Config.m_ClDummy].m_TargetY = (int)(std::cos(t * 3) * 100.0f);
+		}
+
+		// Mirror the actions of the selected player.
+		// This overrides the locally gathered input, so it has to happen after
+		// all the regular input processing above.
+		//
+		// 但玩家自己按下的键优先级更高：镜像只是"托管"，一旦你动手就立刻交还控制权。
+		// 逐项合并而不是整体覆盖，这样你可以只接管移动、其余继续跟着镜像。
+		if(g_Config.m_ClActionMirror)
+		{
+			CNetObj_PlayerInput &Cur = m_aInputData[g_Config.m_ClDummy];
+			const CNetObj_PlayerInput &Last = m_MirrorLastWritten;
+
+			// 判断"玩家是不是真的按了这个键"。
+			// 关键：m_aInputData 是持久状态，上一帧镜像写进去的值这一帧还在。
+			// 如果直接 if(Cur.m_Jump) 判断，就会把镜像自己的残值当成玩家输入，
+			// 于是每帧都用它盖掉新的镜像值 —— 动作冻结在第一次，表现就是"卡住"。
+			// 所以只有在"当前值和上一帧镜像写的值不同"时，才算玩家动过手。
+			const bool PlayerDir = Cur.m_Direction != 0 && Cur.m_Direction != Last.m_Direction;
+			const bool PlayerJump = Cur.m_Jump != 0 && Cur.m_Jump != Last.m_Jump;
+			const bool PlayerHook = (Cur.m_Hook & 1) != 0 && Cur.m_Hook != Last.m_Hook;
+			const bool PlayerFire = (Cur.m_Fire & 1) != 0 && Cur.m_Fire != Last.m_Fire;
+
+			CNetObj_PlayerInput MirroredInput;
+			if(GetMirrorInput(&MirroredInput))
+			{
+				// 先记下【纯镜像值】，再让玩家的按键覆盖它。
+				// 顺序很重要：如果记的是覆盖之后的值，玩家按住方向键时，
+				// 下一帧"当前值 == 上次记录值"，会被误判成"镜像残值"，
+				// 于是被镜像的 0 盖掉 —— 表现为按住 A/D 走走停停、特别慢。
+				m_MirrorLastWritten = MirroredInput;
+
+				if(PlayerDir)
+					MirroredInput.m_Direction = Cur.m_Direction;
+				if(PlayerJump)
+					MirroredInput.m_Jump = Cur.m_Jump;
+				if(PlayerHook)
+					MirroredInput.m_Hook = Cur.m_Hook;
+				if(PlayerFire)
+					MirroredInput.m_Fire = Cur.m_Fire;
+				Cur = MirroredInput;
+				m_MirrorWasActive = true;
+			}
+			else if(m_MirrorWasActive)
+			{
+				// 镜像中断（目标消失 / 历史没攒够）：必须把镜像写过的动作清掉，
+				// 否则 m_aInputData 会一直保持最后一个动作，人物就"卡住"了。
+				// 注意只在【之前真的镜像过】时才清 —— 总开关关着时每帧都清会把玩家直接冻住。
+				Cur.m_Direction = 0;
+				Cur.m_Jump = 0;
+				Cur.m_Hook = 0;
+				Cur.m_Fire &= ~1;
+				m_MirrorLastWritten = {};
+				m_MirrorWasActive = false;
+			}
+		}
+
+
+		// ---- 自动切锤 ----
+		const int SnapWeapon = GameClient()->m_Snap.m_pLocalCharacter ? GameClient()->m_Snap.m_pLocalCharacter->m_Weapon : -1;
+		const int PredWeapon = GameClient()->m_PredictedChar.m_ActiveWeapon;
+		const bool AutoHammerForcing = ApplyAutoHammerSwitch(GameClient(), &m_aInputData[g_Config.m_ClDummy], g_AutoHammerFireDown[g_Config.m_ClDummy], SnapWeapon, PredWeapon);
+		// check if we need to send input
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Direction != m_aLastData[g_Config.m_ClDummy].m_Direction;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Jump != m_aLastData[g_Config.m_ClDummy].m_Jump;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Fire != m_aLastData[g_Config.m_ClDummy].m_Fire;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Hook != m_aLastData[g_Config.m_ClDummy].m_Hook;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_WantedWeapon != m_aLastData[g_Config.m_ClDummy].m_WantedWeapon;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_NextWeapon != m_aLastData[g_Config.m_ClDummy].m_NextWeapon;
+		Send = Send || m_aInputData[g_Config.m_ClDummy].m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
+		Send = Send || time_get() > m_LastSendTime + time_freq() / 25; // send at least 25 Hz
+		Send = Send || AutoHammerForcing; // 自动切锤期间保证每帧都把切枪请求带出去
+		Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (m_aInputData[g_Config.m_ClDummy].m_Direction || m_aInputData[g_Config.m_ClDummy].m_Jump || m_aInputData[g_Config.m_ClDummy].m_Hook));
+	}
+
+	// copy and return size
+	m_aLastData[g_Config.m_ClDummy] = m_aInputData[g_Config.m_ClDummy];
+
+	if(!Send)
+		return 0;
+
+	m_LastSendTime = time_get();
+	mem_copy(pData, &m_aInputData[g_Config.m_ClDummy], sizeof(m_aInputData[0]));
+	return sizeof(m_aInputData[0]);
+}
+
+void CControls::OnRender()
+{
+	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
+		return;
+
+	if(g_Config.m_ClAutoswitchWeaponsOutOfAmmo && !GameClient()->m_GameInfo.m_UnlimitedAmmo && GameClient()->m_Snap.m_pLocalCharacter)
+	{
+		// Keep track of ammo count, we know weapon ammo only when we switch to that weapon, this is tracked on server and protocol does not track that
+		m_aAmmoCount[std::max(0, GameClient()->m_Snap.m_pLocalCharacter->m_Weapon % NUM_WEAPONS)] = GameClient()->m_Snap.m_pLocalCharacter->m_AmmoCount;
+		// Autoswitch weapon if we're out of ammo
+		if(m_aInputData[g_Config.m_ClDummy].m_Fire % 2 != 0 &&
+			GameClient()->m_Snap.m_pLocalCharacter->m_AmmoCount == 0 &&
+			GameClient()->m_Snap.m_pLocalCharacter->m_Weapon != WEAPON_HAMMER &&
+			GameClient()->m_Snap.m_pLocalCharacter->m_Weapon != WEAPON_NINJA)
+		{
+			int Weapon;
+			for(Weapon = WEAPON_LASER; Weapon > WEAPON_GUN; Weapon--)
+			{
+				if(Weapon == GameClient()->m_Snap.m_pLocalCharacter->m_Weapon)
+					continue;
+				if(m_aAmmoCount[Weapon] > 0)
+					break;
+			}
+			if(Weapon != GameClient()->m_Snap.m_pLocalCharacter->m_Weapon)
+				m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = Weapon + 1;
+		}
+	}
+
+	// update target pos
+	if(GameClient()->m_Snap.m_pGameInfoObj && !GameClient()->m_Snap.m_SpecInfo.m_Active)
+	{
+		// make sure to compensate for smooth dyncam to ensure the cursor stays still in world space if zoomed
+		vec2 DyncamOffsetDelta = GameClient()->m_Camera.m_DyncamTargetCameraOffset - GameClient()->m_Camera.m_aDyncamCurrentCameraOffset[g_Config.m_ClDummy];
+		float Zoom = GameClient()->m_Camera.m_Zoom;
+		m_aTargetPos[g_Config.m_ClDummy] = GameClient()->m_LocalCharacterPos + m_aMousePos[g_Config.m_ClDummy] - DyncamOffsetDelta + DyncamOffsetDelta / Zoom;
+	}
+	else if(GameClient()->m_Snap.m_SpecInfo.m_Active && GameClient()->m_Snap.m_SpecInfo.m_UsePosition)
+	{
+		m_aTargetPos[g_Config.m_ClDummy] = GameClient()->m_Snap.m_SpecInfo.m_Position + m_aMousePos[g_Config.m_ClDummy];
+	}
+	else
+	{
+		m_aTargetPos[g_Config.m_ClDummy] = m_aMousePos[g_Config.m_ClDummy];
+	}
+}
+
+bool CControls::OnCursorMove(float x, float y, IInput::ECursorType CursorType)
+{
+	if(GameClient()->IsWorldPaused())
+		return false;
+
+	if(CursorType == IInput::CURSOR_JOYSTICK && g_Config.m_InpControllerAbsolute && GameClient()->m_Snap.m_pGameInfoObj && !GameClient()->m_Snap.m_SpecInfo.m_Active)
+	{
+		vec2 AbsoluteDirection;
+		if(Input()->GetActiveJoystick()->Absolute(&AbsoluteDirection.x, &AbsoluteDirection.y))
+		{
+			m_aMousePos[g_Config.m_ClDummy] = AbsoluteDirection * GetMaxMouseDistance();
+			GameClient()->m_Controls.m_aMouseInputType[g_Config.m_ClDummy] = CControls::EMouseInputType::ABSOLUTE;
+		}
+		return true;
+	}
+
+	float Factor = 1.0f;
+	if(g_Config.m_ClDyncam && g_Config.m_ClDyncamMousesens)
+	{
+		Factor = g_Config.m_ClDyncamMousesens / 100.0f;
+	}
+	else
+	{
+		switch(CursorType)
+		{
+		case IInput::CURSOR_MOUSE:
+			Factor = g_Config.m_InpMousesens / 100.0f;
+			break;
+		case IInput::CURSOR_JOYSTICK:
+			Factor = g_Config.m_InpControllerSens / 100.0f;
+			break;
+		default:
+			dbg_assert_failed("CControls::OnCursorMove CursorType %d", (int)CursorType);
+		}
+	}
+
+	if(GameClient()->m_Snap.m_SpecInfo.m_Active && GameClient()->m_Snap.m_SpecInfo.m_SpectatorId < 0)
+		Factor *= GameClient()->m_Camera.m_Zoom;
+
+	m_aMousePos[g_Config.m_ClDummy] += vec2(x, y) * Factor;
+	GameClient()->m_Controls.m_aMouseInputType[g_Config.m_ClDummy] = CControls::EMouseInputType::RELATIVE;
+	ClampMousePos();
+	return true;
+}
+
+void CControls::ClampMousePos()
+{
+	if(GameClient()->m_Snap.m_SpecInfo.m_Active && GameClient()->m_Snap.m_SpecInfo.m_SpectatorId < 0)
+	{
+		m_aMousePos[g_Config.m_ClDummy].x = std::clamp(m_aMousePos[g_Config.m_ClDummy].x, -201.0f * 32, (Collision()->GetWidth() + 201.0f) * 32.0f);
+		m_aMousePos[g_Config.m_ClDummy].y = std::clamp(m_aMousePos[g_Config.m_ClDummy].y, -201.0f * 32, (Collision()->GetHeight() + 201.0f) * 32.0f);
+	}
+	else
+	{
+		const float MouseMin = GetMinMouseDistance();
+		const float MouseMax = GetMaxMouseDistance();
+
+		float MouseDistance = length(m_aMousePos[g_Config.m_ClDummy]);
+		if(MouseDistance < 0.001f)
+		{
+			m_aMousePos[g_Config.m_ClDummy].x = 0.001f;
+			m_aMousePos[g_Config.m_ClDummy].y = 0;
+			MouseDistance = 0.001f;
+		}
+		if(MouseDistance < MouseMin)
+			m_aMousePos[g_Config.m_ClDummy] = normalize_pre_length(m_aMousePos[g_Config.m_ClDummy], MouseDistance) * MouseMin;
+		MouseDistance = length(m_aMousePos[g_Config.m_ClDummy]);
+		if(MouseDistance > MouseMax)
+			m_aMousePos[g_Config.m_ClDummy] = normalize_pre_length(m_aMousePos[g_Config.m_ClDummy], MouseDistance) * MouseMax;
+	}
+}
+
+float CControls::GetMinMouseDistance() const
+{
+	return g_Config.m_ClDyncam ? g_Config.m_ClDyncamMinDistance : g_Config.m_ClMouseMinDistance;
+}
+
+float CControls::GetMaxMouseDistance() const
+{
+	float CameraMaxDistance = 200.0f;
+	float FollowFactor = (g_Config.m_ClDyncam ? g_Config.m_ClDyncamFollowFactor : g_Config.m_ClMouseFollowfactor) / 100.0f;
+	float DeadZone = g_Config.m_ClDyncam ? g_Config.m_ClDyncamDeadzone : g_Config.m_ClMouseDeadzone;
+	float MaxDistance = g_Config.m_ClDyncam ? g_Config.m_ClDyncamMaxDistance : g_Config.m_ClMouseMaxDistance;
+	return std::min(FollowFactor != 0.0f ? CameraMaxDistance / FollowFactor + DeadZone : MaxDistance, MaxDistance);
+}
