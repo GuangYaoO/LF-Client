@@ -1858,7 +1858,7 @@ void CHud::RenderNetStats()
 {
 	// 镜像诊断默认关闭：左上角不再常驻这行文字，需要时用控制台 mirror_debug 1 打开。
 	float StatsY = 3.0f;
-	if(g_Config.m_ClMirrorDebug && (g_Config.m_ClActionMirror || g_Config.m_ClPlayerSyncMaster))
+	if(g_Config.m_ClMirrorDebug && (g_Config.m_ClActionMirror || g_Config.m_ClPlayerSyncMaster || g_Config.m_ClAutoSwitchHammer))
 	{
 		const CControls &Controls = GameClient()->m_Controls;
 		const char *pFail;
@@ -1880,10 +1880,12 @@ void CHud::RenderNetStats()
 		case 3: pChat = "条件未满足"; break;
 		default: pChat = "无消息"; break;
 		}
-		str_format(aMirror, sizeof(aMirror), "镜像 %s 目标%d 延迟%d | 出 D%d J%d H%d F%d | 源 JS%d HS%d AT%d | 聊天%s(id%d)",
+		str_format(aMirror, sizeof(aMirror), "镜像 %s 目标%d 延迟%d | 出 D%d J%d H%d F%d | 源 JS%d HS%d AT%d | 按下 源%d 我%d | 锤 st%d hold%d down%d | 聊天%s(id%d)",
 			pFail, Controls.m_MirrorTarget, Controls.m_MirrorDelay,
 			Controls.m_MirrorOutDir, Controls.m_MirrorOutJump, Controls.m_MirrorOutHook, Controls.m_MirrorOutFire,
 			Controls.m_MirrorSrcJumped, Controls.m_MirrorSrcHookState, Controls.m_MirrorSrcAttackTick,
+			Controls.m_MirrorSrcPresses, Controls.m_MirrorOutPresses,
+			Controls.m_AutoHammerDbgState, Controls.m_AutoHammerDbgHold, Controls.m_AutoHammerDbgDown,
 			pChat, GameClient()->m_ChatMirrorLastId);
 		TextRender()->TextColor(Controls.m_MirrorOk ? ColorRGBA(0.55f, 0.9f, 0.55f, 0.9f) : ColorRGBA(0.95f, 0.55f, 0.55f, 0.9f));
 		TextRender()->Text(3.0f, StatsY, 6.5f, aMirror, -1.0f);

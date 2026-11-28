@@ -41,6 +41,11 @@ public:
 
 	// 镜像诊断（只读，HUD 显示用）
 	bool m_MirrorOk = false;      // 本帧是否成功生成了镜像输入
+	int m_MirrorSrcPresses = 0;   // 目标的开火按下次数（诊断用）
+	int m_AutoHammerDbgState = 0; // 自动切锤状态机（诊断用）
+	int m_AutoHammerDbgHold = 0;  // 是否在压火
+	int m_AutoHammerDbgDown = 0;  // 左键是否真的按着
+	int m_MirrorOutPresses = 0;   // 我方实际送出的开火按下次数（诊断用）
 	int m_MirrorTarget = -1;      // 目标 ClientId
 	int m_MirrorDelay = 0;        // 当前使用的延迟（tick）
 	int m_MirrorOutDir = 0;       // 生成的方向

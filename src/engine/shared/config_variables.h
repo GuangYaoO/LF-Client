@@ -205,6 +205,8 @@ MACRO_CONFIG_INT(ClActionMirrorFire, action_mirror_fire, 0, 0, 1, CFGFLAG_CLIENT
 MACRO_CONFIG_INT(ClActionMirrorWeapon, action_mirror_weapon, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Mirror the weapon switching of the selected player")
 MACRO_CONFIG_INT(ClActionMirrorAim, action_mirror_aim, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Mirror the aim direction of the selected player")
 MACRO_CONFIG_INT(ClActionMirrorDelay, action_mirror_delay, 0, 0, 10, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Delay in ticks when mirroring the selected player's actions")
+MACRO_CONFIG_INT(ClActionMirrorExact, action_mirror_exact, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Mirror the selected player's exact input replayed from server preinputs instead of reconstructing it from the snapshot (near-zero latency)")
+MACRO_CONFIG_INT(ClActionMirrorAhead, action_mirror_ahead, 2, 0, 4, CFGFLAG_CLIENT | CFGFLAG_SAVE, "How many ticks ahead the mirrored player's preinputs may be consumed (each tick is 20ms, lowers mirror latency)")
 MACRO_CONFIG_INT(ClMirrorDebug, mirror_debug, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the mirror diagnostics line in the top-left corner (off by default)")
 MACRO_CONFIG_INT(ClShowTrail, show_trail, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw a fading motion trail behind your own tee")
 MACRO_CONFIG_INT(ClShowTrailLength, show_trail_length, 55, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail length (0 = shortest, 100 = longest)")

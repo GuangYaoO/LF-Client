@@ -526,6 +526,8 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			PlayerCardHeight += 5.0f + 20.0f; // 开火
 			PlayerCardHeight += 5.0f + 20.0f; // 武器
 			PlayerCardHeight += 5.0f + 20.0f; // 瞄准
+			PlayerCardHeight += 5.0f + 20.0f; // 精确模式
+			PlayerCardHeight += 5.0f + 20.0f; // 预读
 			PlayerCardHeight += 5.0f + 20.0f; // 延迟
 		}
 		PlayerCardHeight += 5.0f + 20.0f; // 动作提示
@@ -795,6 +797,24 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				g_Config.m_ClActionMirrorAim ^= 1;
 			}
 
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			if(DoButton_CheckBox(&g_Config.m_ClActionMirrorExact, "精确模式（照抄服务器提前转发的输入，延迟≈0）", g_Config.m_ClActionMirrorExact, &Row))
+			{
+				g_Config.m_ClActionMirrorExact ^= 1;
+			}
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			char aAheadBuf[96];
+			str_format(aAheadBuf, sizeof(aAheadBuf), "预读（用 %d tick 之后的输入，约 %.0fms）", g_Config.m_ClActionMirrorAhead, (float)g_Config.m_ClActionMirrorAhead * 1000.0f / 50.0f);
+			Ui()->DoLabel(&Row, aAheadBuf, 12.0f, TEXTALIGN_ML);
+			CUIRect AheadSlider = Row;
+			AheadSlider.x += 300.0f;
+			AheadSlider.w -= 300.0f;
+			static int s_AheadSliderId = 0;
+			float AheadVal = (float)g_Config.m_ClActionMirrorAhead / 4.0f;
+			AheadVal = Ui()->DoScrollbarH(&s_AheadSliderId, &AheadSlider, AheadVal);
+			g_Config.m_ClActionMirrorAhead = std::clamp(round_to_int(AheadVal * 4.0f), 0, 4);
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
 			char aDelayBuf[80];

@@ -53,6 +53,12 @@ static bool g_AutoHammerFireDown[NUM_DUMMIES] = {false, false};
 // 自动切锤的状态（放函数外，死亡/重开要能清干净）
 static int s_AutoHammerState = 0; // 0 空闲，1 请求切锤，2 补开火，3 拿着锤子不放，4 回切原武器
 static int s_AutoHammerRestoreWeapon = -1;
+// 上一轮应该回到的武器。回枪请求可能因为快照/丢包没落地，人还停在锤子上，
+// 这时不能把状态清掉（清掉之后就再也没人请求回枪，表现就是"切不回枪"）。
+static int s_AutoHammerLastRestore = -1;
+// 兜底只在「刚回枪却没落地」的短窗口里生效（15 tick）。窗口过了还停在锤子上，
+// 那就是玩家自己按数字键选的锤子，绝不能把他拽回去。
+static int s_AutoHammerRestoreGuard = 0;
 static int s_AutoHammerWaitTicks = 0;
 // 上一 tick 我们自己写进 m_Fire / m_WantedWeapon 的值。引擎把玩家的按键直接写进这两个字段，
 // 所以「原始值 != 我们上次写的值」就说明是玩家自己动了手 —— 这比监听按键事件可靠，
@@ -62,6 +68,38 @@ static int s_AutoHammerWrittenWant = -1;
 // 从「补开火」进入「回切」时，如果玩家还按着左键，就先不让它重新触发切锤，
 // 必须等松手再按。否则长按会一直停在锤子上永远回不去。
 static bool s_AutoHammerBlockRearm = false;
+// 挥完锤、切回枪之后，如果左键还按着，就继续压住开火：
+// 只有松手再按（新的一次按下）才允许枪真正开火，避免"枪一回来就走火"。
+static bool s_AutoHammerHoldFire = false;
+
+// m_Fire 是 0~63 的计数器，服务器用 CountInput 从"上一帧"一步一步走到"这一帧"，
+// 中间每经过一个奇数就算一次按下。所以它只能单调 +1：
+// 想放开开火时绝不能写 m_Fire &= ~1（5 -> 4 会让它绕完整圈，凭空数出几十次按下，
+// 实际表现就是"松开按键时又多打一下"）。这里统一走"最多 +1 落位到目标奇偶"。
+static int MirrorFireStep(int Fire, int WantOdd)
+{
+	Fire &= INPUT_STATE_MASK;
+	if((Fire & 1) == (WantOdd ? 1 : 0))
+		return Fire;
+	return (Fire + 1) & INPUT_STATE_MASK;
+}
+// m_Fire 是 0~63 的自增计数器，服务器用 CountInput(上一帧, 这一帧) 数出中间经过了几个奇数。
+// 所以"让这一帧不开火"不能只是把它写成偶数 —— 上一帧是 4、这一帧写成 6，中间已经经过了 5，
+// 服务器照样算一次按下（打出来就是一枪）。真正的静默是让它停在上一帧那个偶数上不动。
+static int FireSilentFrom(int LastFire)
+{
+	LastFire &= INPUT_STATE_MASK;
+	// 上一帧是奇数说明那一枪已经在路上，只能补一步落到偶数（这一步不算新的按下）
+	if(LastFire & 1)
+		return (LastFire + 1) & INPUT_STATE_MASK;
+	return LastFire; // 原地不动：CountInput 0 次
+}
+// 让这一帧正好按下一次（并从上一帧停到下一个偶数，等于"点一下"）：
+// 从 Last 出发走到 Last+2，中间只经过 Last+1 这一个奇数 -> 服务器数出 1 次。
+static int FireClickFrom(int LastFire)
+{
+	return (LastFire + 2) & INPUT_STATE_MASK;
+}
 
 static void ResetAutoHammerSwitch()
 {
@@ -71,6 +109,7 @@ static void ResetAutoHammerSwitch()
 	s_AutoHammerWrittenFire = -1;
 	s_AutoHammerWrittenWant = -1;
 	s_AutoHammerBlockRearm = false;
+	s_AutoHammerHoldFire = false;
 }
 
 // 自动切锤的「附近有没有人」判定半径，单位是世界坐标（32 = 1 格）
@@ -139,7 +178,7 @@ static bool AutoHammerSomeoneNearby(const CGameClient *pGameClient, int *pFoundI
 //   第 2 tick：仍然请求切锤 + 开火 -> 服务器在这 tick 才把锤子换上，同一 tick 就把这一锤挥出去
 //   之后若干 tick：请求回切原武器，前两 tick 压着开火，避免枪刚到手就走火
 // 全程用固定 tick 计数收尾，所以连点也不会因为状态判断漏掉"回切"这一步。
-static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput *pInput, bool FireKeyDown, int SnapWeapon, int PredWeapon)
+static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput *pInput, bool FireKeyDown, int SnapWeapon, int PredWeapon, int LastFire)
 {
 	(void)PredWeapon; // 走固定 tick 排程后不再需要预测武器的回报
 
@@ -195,37 +234,65 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		}
 	}
 
-	int EmitState = s_AutoHammerState;
-	if(State == 2)
-		EmitState = 2; // 状态 2 的收尾放在写完输入之后
+	const int EmitState = s_AutoHammerState;
 
 	switch(EmitState)
 	{
 	case 1:
+		// 只请求切锤，绝不发开火沿：这一 tick 服务器手上还是枪，发沿就是开枪
 		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-		pInput->m_Fire &= ~1; // 还拿着枪，绝不开火
+		pInput->m_Fire = FireSilentFrom(LastFire);
 		break;
 	case 2:
+		// 快照已确认手上是锤子，这一 tick 才给开火沿 -> 这一锤真正挥出去
 		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
-		pInput->m_Fire = (pInput->m_Fire & ~1) | 1; // 干净的偶数 -> 奇数跳变，正好在这一刻挥锤
+		pInput->m_Fire = FireClickFrom(LastFire);
 		break;
 	case 3:
 		if(s_AutoHammerRestoreWeapon >= 0)
 			pInput->m_WantedWeapon = s_AutoHammerRestoreWeapon + 1;
-		// 前两 tick 压着开火：枪刚切回来的瞬间按下就变成走火了
-		if(s_AutoHammerWaitTicks <= 2)
-			pInput->m_Fire &= ~1;
-		else if(UserFire)
-			pInput->m_Fire |= 1;
-		else
-			pInput->m_Fire &= ~1;
+		// 回枪全程压火：按左键的意图是“锤一下”，不是“锤完顺手开一枪”
+		pInput->m_Fire = FireSilentFrom(LastFire);
 		break;
 	default:
+		if(s_AutoHammerRestoreGuard > 0)
+			s_AutoHammerRestoreGuard--;
+		// 已经挥完锤、回到枪上了，但左键还没松：继续压住开火，等他松手
+		if(s_AutoHammerHoldFire)
+		{
+			if(UserFire)
+			{
+				pInput->m_Fire = FireSilentFrom(LastFire);
+				s_AutoHammerWrittenFire = -1;
+				s_AutoHammerWrittenWant = -1;
+				g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+				return true;
+			}
+			s_AutoHammerHoldFire = false;
+		}
+		// 快照还显示在锤子上（回枪请求没落地）：继续请求，别把人粘在锤子上
+		if(s_AutoHammerRestoreGuard > 0 && RawWant == 0 && s_AutoHammerLastRestore >= 0 && s_AutoHammerLastRestore < NUM_WEAPONS && SnapWeapon == WEAPON_HAMMER)
+		{
+			pInput->m_WantedWeapon = s_AutoHammerLastRestore + 1;
+			pInput->m_Fire = FireSilentFrom(LastFire);
+			s_AutoHammerWrittenFire = pInput->m_Fire;
+			s_AutoHammerWrittenWant = pInput->m_WantedWeapon;
+			g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+			return true;
+		}
+		// 玩家自己按了数字键换武器：原样放过去，不许用我们的残留值盖掉
+		if(RawWant != 0 && RawWant != s_AutoHammerWrittenWant)
+		{
+			s_AutoHammerWrittenFire = -1;
+			s_AutoHammerWrittenWant = -1;
+			g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
+			return false;
+		}
 		// 空闲：把自己留下的切枪请求清掉，免得残留的 m_WantedWeapon 一直拽着切枪
 		if(s_AutoHammerWrittenWant > 0 || s_AutoHammerWrittenFire > 0)
 		{
 			pInput->m_WantedWeapon = 0;
-			pInput->m_Fire &= ~1;
+			pInput->m_Fire = FireSilentFrom(LastFire);
 			s_AutoHammerWrittenFire = -1;
 			s_AutoHammerWrittenWant = -1;
 			g_AutoHammerFireDown[g_Config.m_ClDummy] = UserFire;
@@ -237,29 +304,57 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		return false;
 	}
 
-	// 写完输入再推进状态，等于每个阶段正好占一个 tick
+	// 写完输入再推进状态
 	if(EmitState == 1)
 	{
-		s_AutoHammerState = 2;
-		s_AutoHammerWaitTicks = 0;
+		s_AutoHammerWaitTicks++;
+		if(SnapWeapon == WEAPON_HAMMER || s_AutoHammerWaitTicks >= 2)
+		{
+			// 服务器已经换上锤子（或固定 3 tick 已过，服务器必定换好）：下一 tick 才发开火沿
+			s_AutoHammerState = 2;
+			s_AutoHammerWaitTicks = 0;
+			AutoHammerLog("hammer ready, swing next", 0, 0);
+		}
+		else if(s_AutoHammerWaitTicks > 10)
+		{
+			// 换枪请求一直没生效：直接回去，别停在锤子上
+			s_AutoHammerState = 3;
+			s_AutoHammerWaitTicks = 0;
+			s_AutoHammerBlockRearm = UserFire;
+			s_AutoHammerHoldFire = false;
+			AutoHammerLog("switch timeout cur=%d", SnapWeapon, 0);
+		}
 	}
-	else if(State == 2)
+	else if(EmitState == 2)
 	{
 		// 这一锤已经挥出去了：开始回切。还按着的话先上锁，等松手再按才会再切锤
 		s_AutoHammerState = 3;
 		s_AutoHammerWaitTicks = 0;
 		s_AutoHammerBlockRearm = UserFire;
+		s_AutoHammerHoldFire = UserFire;
+		AutoHammerLog("swing sent restore=%d", s_AutoHammerRestoreWeapon, 0);
 	}
 	else if(EmitState == 3)
 	{
 		s_AutoHammerWaitTicks++;
-		// 服务器那边换武器要走两个包，所以至少压 3 tick 再把开火权还回去；
-		// 快照确认已经回到原武器就提前收，收不掉也最多等 20 tick，不会粘在锤子上
-		if((SnapWeapon == s_AutoHammerRestoreWeapon && s_AutoHammerWaitTicks >= 3) || s_AutoHammerWaitTicks > 20)
+		// 只认服务器快照：预测武器是按我们自己的请求推出来的，永远“已经回到枪上”，
+		// 用它确认会在服务器还没换枪时就撒手，结果就是回不去
+		const bool BackOnRestore = s_AutoHammerRestoreWeapon >= 0 && SnapWeapon == s_AutoHammerRestoreWeapon;
+		// 回枪也一样：请求连发 5 tick 服务器必定已经换回来，不再干等快照（白等一个 RTT）
+		if((BackOnRestore && s_AutoHammerWaitTicks >= 2) || s_AutoHammerWaitTicks >= 4)
 		{
 			AutoHammerLog("restore done cur=%d want=%d", SnapWeapon, s_AutoHammerRestoreWeapon);
-			s_AutoHammerState = 0;
+			if(s_AutoHammerRestoreWeapon >= 0)
+				s_AutoHammerLastRestore = s_AutoHammerRestoreWeapon;
+			s_AutoHammerRestoreGuard = 15;
 			s_AutoHammerRestoreWeapon = -1;
+			s_AutoHammerState = 0;
+		}
+		else if(s_AutoHammerWaitTicks > 40)
+		{
+			// 一直回不去：继续每 tick 请求，只把等待计数降下来别无限涨
+			AutoHammerLog("restore slow cur=%d want=%d", SnapWeapon, s_AutoHammerRestoreWeapon);
+			s_AutoHammerWaitTicks = 10;
 		}
 	}
 
@@ -577,6 +672,8 @@ bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
 		s_FirePressTick = -1000;
 		for(auto &State : s_aHistory)
 			State.m_Tick = -1;
+		m_MirrorSrcPresses = 0;
+		m_MirrorOutPresses = 0;
 	}
 
 	const int CurTick = Client()->GameTick(g_Config.m_ClDummy);
@@ -600,6 +697,95 @@ bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
 		Slot.m_TargetY = Char.m_HasExtendedData ? Char.m_ExtendedData.m_TargetY : 0;
 	}
 
+	// ---- 精确模式：直接采用服务器提前广播的目标输入（preinput） ----
+	// 快照里的 m_Cur 是"他已经做出来的动作"，从它反推出来的输入注定慢半拍；
+	// 开了 sv_preinput 的服务器会把玩家输入放在其正确 tick 之前转发给其他人，
+	// 客户端本来就拿它做别人身上的预测。镜像直接照抄这一条输入，
+	// 方向/瞄准/跳跃/钩子/开火/换武器就和屏幕上那一帧同 tick，不用再靠反推和脉冲补。
+	if(g_Config.m_ClActionMirrorExact)
+	{
+		// 只前进的游标：FoundTick 会因丢包/抖动忽高忽低，如果每帧都把"当前这条"
+		// 的按压状态直接写出去，同一次按下就会被写进去、退出来、再写进去 ——
+		// 服务器看到的就是多下。所以状态只取"已经处理到的最新一 tick"。
+		static int s_PreCursor = -1000;
+		static int s_PreParity = 0;
+
+		const CNetMsg_Sv_PreInput *pPre = nullptr;
+		int FoundTick = -1;
+		// 从最超前的往后找：服务器把输入提前送过来，越超前的那条越"新"，
+		// 用上它就是直接吃掉网络往返那一段延迟（剩下的只是抢跑的时间）。
+		for(int Ahead = g_Config.m_ClActionMirrorAhead; Ahead >= -1 && pPre == nullptr; Ahead--)
+		{
+			const int T = CurTick + 1 + Ahead;
+			const CNetMsg_Sv_PreInput &Pre = GameClient()->m_aClients[TargetId].m_aPreInputs[((T % 200) + 200) % 200];
+			if(Pre.m_IntendedTick == T)
+			{
+				pPre = &Pre;
+				FoundTick = T;
+			}
+		}
+		if(pPre)
+		{
+			// 真正的不连续（刚切目标 / 重连 / 长时间没数据）才重置
+			if(s_PreCursor < CurTick - 20 || s_PreCursor > FoundTick + 5)
+			{
+				s_PreCursor = FoundTick - 1;
+				s_PreParity = pPre->m_Fire & 1;
+			}
+			// 只往前走，绝不回退：回退会把处理过的按下重新算一次
+			if(FoundTick > s_PreCursor)
+			{
+				for(int T = s_PreCursor + 1; T <= FoundTick; T++)
+				{
+					const CNetMsg_Sv_PreInput &St = GameClient()->m_aClients[TargetId].m_aPreInputs[((T % 200) + 200) % 200];
+					if(St.m_IntendedTick != T)
+						continue;
+					const int NewParity = St.m_Fire & 1;
+					if(NewParity && !s_PreParity)
+						m_MirrorSrcPresses++;
+					s_PreParity = NewParity;
+				}
+				s_PreCursor = FoundTick;
+			}
+
+			CNetObj_PlayerInput Input = m_aInputData[g_Config.m_ClDummy];
+			if(g_Config.m_ClActionMirrorMove)
+				Input.m_Direction = pPre->m_Direction;
+			if(g_Config.m_ClActionMirrorJump)
+				Input.m_Jump = pPre->m_Jump;
+			if(g_Config.m_ClActionMirrorHook)
+				Input.m_Hook = pPre->m_Hook;
+			if(g_Config.m_ClActionMirrorWeapon && pPre->m_WantedWeapon >= 1 && pPre->m_WantedWeapon <= NUM_WEAPONS)
+				Input.m_WantedWeapon = pPre->m_WantedWeapon;
+			if(g_Config.m_ClActionMirrorFire)
+			{
+				// 按压状态取 s_PreParity（只前进的游标那一条），绝不取会回退的 FoundTick：
+				// 他按着就一直按着、他松开就松开，按键沿的数量和他完全一致。
+				Input.m_Fire = MirrorFireStep(Input.m_Fire, s_PreParity);
+			}
+			if(g_Config.m_ClActionMirrorAim)
+			{
+				const vec2 TargetMouse = vec2(pPre->m_TargetX, pPre->m_TargetY);
+				const float DirLen = length(TargetMouse);
+				if(DirLen > 1.0f)
+				{
+					const vec2 Dir = TargetMouse / DirLen;
+					Input.m_TargetX = (int)(Dir.x * 400.0f);
+					Input.m_TargetY = (int)(Dir.y * 400.0f);
+				}
+			}
+
+			m_MirrorOk = true;
+			m_MirrorFail = 0;
+			m_MirrorOutDir = Input.m_Direction;
+			m_MirrorOutJump = Input.m_Jump;
+			m_MirrorOutHook = Input.m_Hook;
+			m_MirrorOutFire = Input.m_Fire;
+			*pInput = Input;
+			return true;
+		}
+		m_MirrorFail = 5; // 精确模式没等到 preinput，退回快照反推
+	}
 	// 取延迟后的那一帧。历史没命中时（刚切目标、tick 回滚）退回最新值，
 	// 而不是直接返回 false —— 中断一帧就会把输入清一次，看起来像闪一下。
 	const int Delay = std::clamp(g_Config.m_ClActionMirrorDelay, 0, MIRROR_HISTORY - 1);
@@ -662,7 +848,15 @@ bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
 	// 只 +1 一次的话，下一帧就回落到偶数，所以只开一枪。
 	// 改成"检测到开火后保持奇数 8 tick"：单发武器（锤子 250ms）只挥一次，
 	// 连发武器（手枪 125ms）能连上。
-	if(g_Config.m_ClActionMirrorFire)
+	if(g_Config.m_ClActionMirrorFire && g_Config.m_ClActionMirrorExact)
+	{
+		// 精确模式下 preinput 偶尔断档（丢包 / 服务器没转发这一帧）会落到这里。
+		// 这里【不能】再走下面那套"造脉冲"：每造一次脉冲就凭空多一个按压沿，
+		// 服务器就多打一下 —— 之前 源3 我10 就是这么来的。
+		// 正确做法是保持上一个镜像状态，等 preinput 接上再照抄。
+		Input.m_Fire = MirrorFireStep(Input.m_Fire, (m_MirrorLastWritten.m_Fire & 1) ? 1 : 0);
+	}
+	else if(g_Config.m_ClActionMirrorFire)
 	{
 		if(s_LastAttackTick < 0)
 			s_LastAttackTick = State.m_AttackTick;
@@ -689,12 +883,12 @@ bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
 		if(CurTick >= s_FirePressTick && CurTick <= s_FirePressTick + HoldTicks)
 		{
 			if(CurTick == s_FirePressTick && (Input.m_Fire & 1))
-				Input.m_Fire &= ~1;
+				Input.m_Fire = MirrorFireStep(Input.m_Fire, 0);
 			else
-				Input.m_Fire |= 1;
+				Input.m_Fire = MirrorFireStep(Input.m_Fire, 1);
 		}
 		else
-			Input.m_Fire &= ~1;
+			Input.m_Fire = MirrorFireStep(Input.m_Fire, 0);
 	}
 
 	// ---- 武器选择：从快照读当前武器 ----
@@ -901,6 +1095,9 @@ int CControls::SnapInput(int *pData)
 			const bool PlayerJump = Cur.m_Jump != 0 && Cur.m_Jump != Last.m_Jump;
 			const bool PlayerHook = (Cur.m_Hook & 1) != 0 && Cur.m_Hook != Last.m_Hook;
 			const bool PlayerFire = (Cur.m_Fire & 1) != 0 && Cur.m_Fire != Last.m_Fire;
+			// 玩家自己按数字键换武器（锤子/枪/钩）：必须放过去，
+			// 否则每帧都被镜像抄过来的 m_WantedWeapon 盖掉，等于换不了武器
+			const bool PlayerWeapon = Cur.m_WantedWeapon != 0 && Cur.m_WantedWeapon != Last.m_WantedWeapon;
 
 			CNetObj_PlayerInput MirroredInput;
 			if(GetMirrorInput(&MirroredInput))
@@ -909,6 +1106,8 @@ int CControls::SnapInput(int *pData)
 				// 顺序很重要：如果记的是覆盖之后的值，玩家按住方向键时，
 				// 下一帧"当前值 == 上次记录值"，会被误判成"镜像残值"，
 				// 于是被镜像的 0 盖掉 —— 表现为按住 A/D 走走停停、特别慢。
+				if((MirroredInput.m_Fire & 1) && !(Last.m_Fire & 1))
+					m_MirrorOutPresses++;
 				m_MirrorLastWritten = MirroredInput;
 
 				if(PlayerDir)
@@ -919,6 +1118,8 @@ int CControls::SnapInput(int *pData)
 					MirroredInput.m_Hook = Cur.m_Hook;
 				if(PlayerFire)
 					MirroredInput.m_Fire = Cur.m_Fire;
+				if(PlayerWeapon)
+					MirroredInput.m_WantedWeapon = Cur.m_WantedWeapon;
 				Cur = MirroredInput;
 				m_MirrorWasActive = true;
 			}
@@ -930,7 +1131,7 @@ int CControls::SnapInput(int *pData)
 				Cur.m_Direction = 0;
 				Cur.m_Jump = 0;
 				Cur.m_Hook = 0;
-				Cur.m_Fire &= ~1;
+				Cur.m_Fire = MirrorFireStep(Cur.m_Fire, 0);
 				m_MirrorLastWritten = {};
 				m_MirrorWasActive = false;
 			}
@@ -940,7 +1141,30 @@ int CControls::SnapInput(int *pData)
 		// ---- 自动切锤 ----
 		const int SnapWeapon = GameClient()->m_Snap.m_pLocalCharacter ? GameClient()->m_Snap.m_pLocalCharacter->m_Weapon : -1;
 		const int PredWeapon = GameClient()->m_PredictedChar.m_ActiveWeapon;
-		const bool AutoHammerForcing = ApplyAutoHammerSwitch(GameClient(), &m_aInputData[g_Config.m_ClDummy], g_AutoHammerFireDown[g_Config.m_ClDummy], SnapWeapon, PredWeapon);
+		// 镜像接管时不能让自动切锤插手：它自己会改 m_Fire / m_WantedWeapon，
+		// 叠在镜像照抄过来的按键上就会多挥一两下锤（"他一枪我三下"的另一种来源）。
+		const bool MirrorHasControl = g_Config.m_ClPlayerSyncMaster && g_Config.m_ClActionMirror && m_MirrorOk;
+		if(MirrorHasControl && g_Config.m_ClAutoSwitchHammer)
+		{
+			// 让位前先把可能留在锤子上的切枪请求还原：否则镜像一开，
+			// 状态机被中途清掉，人会一直停在锤子上，之后再关镜像自动切锤
+			// 也触发不了（prerequisite：SnapWeapon != hammer），表现就是"不行"。
+			if(s_AutoHammerRestoreWeapon >= 0 && s_AutoHammerRestoreWeapon < NUM_WEAPONS && SnapWeapon != s_AutoHammerRestoreWeapon)
+			{
+				// 人还在锤子上：继续请求回枪，确认回到原武器之前不许清状态，
+				// 清掉之后就再也没人请求回枪（"有时候切不回枪"就是这里）
+				m_aInputData[g_Config.m_ClDummy].m_WantedWeapon = s_AutoHammerRestoreWeapon + 1;
+				m_aInputData[g_Config.m_ClDummy].m_Fire = MirrorFireStep(m_aInputData[g_Config.m_ClDummy].m_Fire, 0);
+			}
+			else
+			{
+				ResetAutoHammerSwitch();
+			}
+		}
+		const bool AutoHammerForcing = MirrorHasControl ? false : ApplyAutoHammerSwitch(GameClient(), &m_aInputData[g_Config.m_ClDummy], g_AutoHammerFireDown[g_Config.m_ClDummy], SnapWeapon, PredWeapon, m_aLastData[g_Config.m_ClDummy].m_Fire);
+		m_AutoHammerDbgState = s_AutoHammerState;
+		m_AutoHammerDbgHold = s_AutoHammerHoldFire ? 1 : 0;
+		m_AutoHammerDbgDown = g_AutoHammerFireDown[g_Config.m_ClDummy] ? 1 : 0;
 		// check if we need to send input
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Direction != m_aLastData[g_Config.m_ClDummy].m_Direction;
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Jump != m_aLastData[g_Config.m_ClDummy].m_Jump;
@@ -951,6 +1175,8 @@ int CControls::SnapInput(int *pData)
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
 		Send = Send || time_get() > m_LastSendTime + time_freq() / 25; // send at least 25 Hz
 		Send = Send || AutoHammerForcing; // 自动切锤期间保证每帧都把切枪请求带出去
+		// 镜像开着且这一帧拿到了输入：每 tick 都送出去，避免服务器还在用几帧前的旧输入
+		Send = Send || (g_Config.m_ClPlayerSyncMaster && g_Config.m_ClActionMirror && m_MirrorOk);
 		Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (m_aInputData[g_Config.m_ClDummy].m_Direction || m_aInputData[g_Config.m_ClDummy].m_Jump || m_aInputData[g_Config.m_ClDummy].m_Hook));
 	}
 
