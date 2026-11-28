@@ -1623,6 +1623,45 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 		});
 
+		// ---- 卡片：游戏（自动切锤开关 + 触发距离） ----
+		{
+			// 勾选 1 行 + 滑条 1 行 + 说明 1 行，每行 5+20
+			const float GameCardHeight = (5.0f + 20.0f) * 3.0f;
+			DrawCard("游戏", GameCardHeight, [&](CUIRect Content) {
+				CUIRect Row;
+
+				Content.HSplitTop(5.0f, nullptr, &Content);
+				Content.HSplitTop(20.0f, &Row, &Content);
+				if(DoButton_CheckBox(&g_Config.m_ClAutoSwitchHammer, "自动切锤（拿枪开火时先切锤敲一下再切回原武器）", g_Config.m_ClAutoSwitchHammer, &Row))
+				{
+					g_Config.m_ClAutoSwitchHammer ^= 1;
+				}
+
+				// 触发距离：这个范围内有别的玩家才自动切锤（0 = 不限，一直切）
+				Content.HSplitTop(5.0f, nullptr, &Content);
+				Content.HSplitTop(20.0f, &Row, &Content);
+				{
+					CUIRect Label, Bar;
+					Row.VSplitMid(&Label, &Bar, std::min(10.0f, Row.w * 0.05f));
+					char aBuf[128];
+					if(g_Config.m_ClAutoSwitchHammerRange <= 0)
+						str_copy(aBuf, "触发距离: 不限（一直切）", sizeof(aBuf));
+					else
+						str_format(aBuf, sizeof(aBuf), "触发距离: %.1f 格", g_Config.m_ClAutoSwitchHammerRange / 32.0f);
+					Ui()->DoLabel(&Label, aBuf, Label.h * CUi::ms_FontmodHeight * 0.8f, TEXTALIGN_ML);
+
+					float Rel = CUi::ms_LinearScrollbarScale.ToRelative(g_Config.m_ClAutoSwitchHammerRange, 0, 400);
+					Rel = Ui()->DoScrollbarH(&g_Config.m_ClAutoSwitchHammerRange, &Bar, Rel);
+					g_Config.m_ClAutoSwitchHammerRange = CUi::ms_LinearScrollbarScale.ToAbsolute(Rel, 0, 400);
+				}
+
+				Content.HSplitTop(3.0f, nullptr, &Content);
+				Content.HSplitTop(16.0f, &Row, &Content);
+				TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
+				Ui()->DoLabel(&Row, "32 世界单位 = 1 格，拉到最左 = 不限距离。也可以在「我的指令」里用 cl_auto_switch_hammer 1 / 0 开关。", 11.0f, TEXTALIGN_ML);
+				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+			});
+		}
 		// ---- 卡片：玩家指示器（屏幕外玩家的边缘指示） ----
 		{
 			static CButtonContainer s_IndicatorAliveColorButton;
