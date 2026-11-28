@@ -5,9 +5,12 @@ LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编�
 
 ## 下载
 
-- [下载最新版本（Windows 64 位）](https://gitee.com/yangwxk/LF-Client/releases/latest) —— 解压即用，不需要额外安装任何运行库
-- [全部发行版](https://gitee.com/yangwxk/LF-Client/releases)
+- [下载最新版本（Windows 64 位）](https://github.com/GuangYaoO/LF-Client/releases/latest) —— 解压即用，不需要额外安装任何运行库
+- [全部发行版（GitHub）](https://github.com/GuangYaoO/LF-Client/releases)
+- 国内镜像（Gitee）：[最新版](https://gitee.com/yangwxk/LF-Client/releases/latest) / [全部发行版](https://gitee.com/yangwxk/LF-Client/releases)
 - 想自己编译：见文末「从源码构建」（克隆后先拉第三方依赖，再照官方方式构建）
+
+代码仓库：GitHub [GuangYaoO/LF-Client](https://github.com/GuangYaoO/LF-Client) · Gitee [yangwxk/LF-Client](https://gitee.com/yangwxk/LF-Client)（两侧内容一致）
 
 > 首次运行：解压后双击 `DDNet.exe` 即可；`启动网易云(精确同步).bat` 只有用网易云歌词/进度时才需要。
 
