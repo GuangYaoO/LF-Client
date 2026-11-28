@@ -52,7 +52,7 @@ LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编�
 
 ## 客户端使用
 
-1. 解压 `DDNet-Client_2026-11-28.zip`
+1. 解压 `LF-Client_20.2.zip`
 2. 双击文件夹里的 `DDNet.exe` 即可，无需启动脚本
 3. 首次运行生成配置目录 `%APPDATA%\DDNet`（settings、截图、下载的地图、皮肤、demo 都在这）
 4. 删掉该目录 = 恢复默认设置
