@@ -1,6 +1,6 @@
-# LF 客户端（基于 DDNet 20.2）
+# LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client（基于 DDNet 20.2）
 
-LF Client —— 基于官方 DDNet 20.2 源码自行编译、自行加功能的 Windows 客户端。
+LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编译、自行加功能的 Windows 客户端。
 和官方版协议完全一致（`GAME_NETVERSION` 未改），可以直接进官方服务器，存档、皮肤、demo 与官方版通用。
 
 ## 特色功能
