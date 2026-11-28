@@ -1989,7 +1989,7 @@ void CHud::RenderPlayerIndicator()
 		if(i == LocalId)
 			continue;
 		const auto &Client = GameClient()->m_aClients[i];
-		const bool Frozen = Client.m_FreezeEnd != 0 || Client.m_LiveFrozen;
+		const bool Frozen = Client.m_FreezeEnd != 0 || Client.m_LiveFrozen || Client.m_DeepFrozen;
 
 		if(!Client.m_Active || Client.m_Spec)
 			continue;
@@ -2026,9 +2026,11 @@ void CHud::RenderPlayerIndicator()
 		ColorRGBA StatusColor;
 		if(Frozen)
 		{
-			StatusColor = ColorRGBA(0.55f, 0.55f, 0.55f, Alpha * 0.5f);
+			// 冻结中的玩家用「冻结色」，不再写死灰色
+			StatusColor = color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClPlayerIndicatorColorFrozen, true));
+			StatusColor.a *= Alpha;
 		}
-				else if(TeamPlay && !GameClient()->IsOtherTeam(i))
+		else if(TeamPlay && !GameClient()->IsOtherTeam(i))
 		{
 			StatusColor = color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClPlayerIndicatorColorSafe, true));
 			StatusColor.a *= Alpha;
@@ -2071,7 +2073,7 @@ void CHud::RenderPlayerIndicator()
 			Info.m_Size = TeeSize;
 			if(s_aTeeFrozen[k])
 			{
-				// 在水里：只把迷你 Tee 画得很淡，不额外盖东西，看起来像被水泡灰了
+				// 落水/冻结：只把迷你 Tee 画得很淡，不额外盖任何颜色，看起来像被水泡灰了
 				RenderTools()->RenderTee(CAnimState::GetIdle(), &Info, 0, vec2(1.0f, 0.0f), s_aTeePos[k], Alpha * 0.5f);
 			}
 			else
