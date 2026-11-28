@@ -3,6 +3,14 @@
 LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编译、自行加功能的 Windows 客户端。
 和官方版协议完全一致（`GAME_NETVERSION` 未改），可以直接进官方服务器，存档、皮肤、demo 与官方版通用。
 
+## 下载
+
+- [下载最新版本（Windows 64 位）](https://gitee.com/yangwxk/LF-Client/releases/latest) —— 解压即用，不需要额外安装任何运行库
+- [全部发行版](https://gitee.com/yangwxk/LF-Client/releases)
+- 想自己编译：见文末「从源码构建」（需要 DDNet 的 `ddnet-libs` 依赖包，不在仓库里）
+
+> 首次运行：解压后双击 `DDNet.exe` 即可；`启动网易云(精确同步).bat` 只有用网易云歌词/进度时才需要。
+
 ## 特色功能
 
 ### 顶部灵动岛
