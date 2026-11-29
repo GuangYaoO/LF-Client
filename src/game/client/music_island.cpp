@@ -3567,6 +3567,25 @@ static void AutoCopySkin(CGameClient *pClient, int FromId)
 	str_copy(g_Config.m_ClPlayerSkin, From.m_aSkinName);
 }
 
+/** 把某个玩家的名字抄成「名字.」（名字太长会被截断）。 */
+static void AutoCopyName(CGameClient *pClient, int FromId)
+{
+	if(FromId < 0 || FromId >= MAX_CLIENTS)
+		return;
+	char aName[64];
+	str_copy(aName, pClient->m_aClients[FromId].m_aName, sizeof(aName));
+	// 名字上限是 16 字节（含结尾 null）。要再加一个 '.'，名字本身最多只能占 14 字节，
+	// 否则 str_copy 会把中文从中间切断变乱码。按字节截断后修掉半个 UTF-8 字符。
+	if(strlen(aName) > sizeof(g_Config.m_PlayerName) - 2)
+	{
+		aName[sizeof(g_Config.m_PlayerName) - 2] = 0;
+		str_utf8_fix_truncation(aName);
+	}
+	char aFinal[64];
+	str_format(aFinal, sizeof(aFinal), "%s.", aName);
+	str_copy(g_Config.m_PlayerName, aFinal, sizeof(g_Config.m_PlayerName));
+}
+
 /** 把刚改的名字/皮肤推给服务器，当场生效（设置面板改信息就是走这个）。 */
 static void AutoApplyInfo(CGameClient *pClient)
 {
@@ -3614,13 +3633,15 @@ void MusicIslandOnHammerHit(CGameClient *pClient, float X, float Y)
 		// 服务端给的命中点基本落在受害者身上（按受害者坐标外推 8 单位），
 		// 只在命中点附近 26 单位内找受害者，避免把旁边的路人当成目标。
 		const int Victim = AutoNearestPlayer(pClient, X, Y, 26.0f, false);
-		str_format(aDbg, sizeof(aDbg), "my swing victim=%d skinCopy=%d", Victim, g_Config.m_ClAutoSkinCopy);
+		str_format(aDbg, sizeof(aDbg), "my swing victim=%d skinCopy=%d nameCopy=%d", Victim, g_Config.m_ClAutoSkinCopy, g_Config.m_ClAutoNameCopy);
 		AutoLog(aDbg);
 		if(Victim < 0)
 			return;
 		g_AutoLastSwingMs = -1.0e9; // 一锤只复制一次
 		if(g_Config.m_ClAutoSkinCopy)
 			AutoCopySkin(pClient, Victim);
+		if(g_Config.m_ClAutoNameCopy)
+			AutoCopyName(pClient, Victim);
 		AutoApplyInfo(pClient);
 		return;
 	}
@@ -3754,7 +3775,8 @@ void CMusicIsland::UpdateAutoFeatures()
 			};
 			static SKeyBind s_aBinds[] = {
 				{&g_Config.m_ClAutoKeySkin, &g_Config.m_ClAutoSkinCopy, "copy-skin", "锤击复制皮肤"},
-								{&g_Config.m_ClAutoKeyHooked, &g_Config.m_ClAutoEmoteHooked, "emote-hooked", "被勾住发表情"},
+				{&g_Config.m_ClAutoKeyName, &g_Config.m_ClAutoNameCopy, "copy-name", "锤击复制名字"},
+				{&g_Config.m_ClAutoKeyHooked, &g_Config.m_ClAutoEmoteHooked, "emote-hooked", "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, &g_Config.m_ClAutoEmoteHammered, "emote-hammered", "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, &g_Config.m_ClAutoEmoteWater, "emote-water", "掉水里发表情"},
 				{&g_Config.m_ClAutoKeyShift, &g_Config.m_ClAutoEmoteShift, "emote-shift", "长按 Shift 连发"},
@@ -3868,8 +3890,11 @@ void CMusicIsland::UpdateAutoFeatures()
 			if(Now - s_LastShiftMs >= (double)Interval)
 			{
 				s_LastShiftMs = Now;
-				// 只发轮盘里悬停选中的那个表情，没有随机发送了
-				const int Id = GameClient()->m_Emoticon.SelectedEmote();
+				int Id;
+				if(g_Config.m_ClAutoEmoteShiftId < 0)
+					Id = (int)(rand() % 16); // 随机按钮打开
+				else
+					Id = GameClient()->m_Emoticon.SelectedEmote(); // 用游戏内轮盘当前悬停的表情
 				CNetMsg_Cl_Emoticon Msg;
 				Msg.m_Emoticon = std::clamp(Id, 0, 15);
 				Client()->SendPackMsgActive(&Msg, MSGFLAG_VITAL);

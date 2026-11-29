@@ -2174,6 +2174,30 @@ void CHud::OnRender()
 	}
 	RenderTargetInfoOverlay();
 
+	if(g_Config.m_ClAvoidDangerDebug)
+	{
+		static const char *s_apAvoidReason[] = {
+			"-", "disabled", "mirror", "no-local-char", "frozen",
+			"hooked(normal mode)", "no danger nearby", "no-op", "ACTIVE",
+			"cooldown", "-"};
+		const CControls &Ctl = GameClient()->m_Controls;
+		int Reason = Ctl.m_AvoidDbgReason;
+		if(Reason < 0 || Reason > 10)
+			Reason = 0;		char aBuf[256];
+		str_format(aBuf, sizeof(aBuf),
+			"avoid[%s]  survive=%d/%d  clr=%.1f  maxclr=%.1f  margin=%d  must=%d feas=%d  out=%d",
+			s_apAvoidReason[Reason],
+			Ctl.m_AvoidDbgSurvive, Ctl.m_AvoidDbgMaxTicks,
+			Ctl.m_AvoidDbgClearance, Ctl.m_AvoidDbgMaxClearance,
+			Ctl.m_AvoidDbgMargin,
+			Ctl.m_AvoidDbgMustAvoid ? 1 : 0,
+			Ctl.m_AvoidDbgFeasible ? 1 : 0,
+			Ctl.m_AvoidDbgOutDir);
+		TextRender()->TextColor(1.0f, 1.0f, 0.2f, 1.0f);
+		TextRender()->Text(10.0f, m_Height - 22.0f, 10.0f, aBuf);
+		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+	}
+
 	RenderCursor();
 }
 

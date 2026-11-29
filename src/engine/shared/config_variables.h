@@ -208,6 +208,20 @@ MACRO_CONFIG_INT(ClActionMirrorDelay, action_mirror_delay, 0, 0, 10, CFGFLAG_CLI
 MACRO_CONFIG_INT(ClActionMirrorExact, action_mirror_exact, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Mirror the selected player's exact input replayed from server preinputs instead of reconstructing it from the snapshot (near-zero latency)")
 MACRO_CONFIG_INT(ClActionMirrorAhead, action_mirror_ahead, 2, 0, 4, CFGFLAG_CLIENT | CFGFLAG_SAVE, "How many ticks ahead the mirrored player's preinputs may be consumed (each tick is 20ms, lowers mirror latency)")
 MACRO_CONFIG_INT(ClMirrorDebug, mirror_debug, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the mirror diagnostics line in the top-left corner (off by default)")
+MACRO_CONFIG_INT(ClAvoidDanger, avoid_danger, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Automatically steer away from dangerous tiles while moving")
+MACRO_CONFIG_INT(ClAvoidDangerDeath, avoid_danger_death, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Treat kill tiles as dangerous")
+MACRO_CONFIG_INT(ClAvoidDangerDeepFreeze, avoid_danger_deepfreeze, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Treat deep freeze tiles as dangerous")
+MACRO_CONFIG_INT(ClAvoidDangerLiveFreeze, avoid_danger_livefreeze, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Treat live freeze tiles as dangerous")
+MACRO_CONFIG_INT(ClAvoidDangerFreeze, avoid_danger_freeze, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Treat normal freeze tiles as dangerous")
+MACRO_CONFIG_INT(ClAvoidDangerLookahead, avoid_danger_lookahead, 10, 1, 40, CFGFLAG_CLIENT | CFGFLAG_SAVE, "How many ticks to look ahead when avoiding dangerous tiles")
+MACRO_CONFIG_INT(ClAvoidDangerMargin, avoid_danger_margin, 8, 0, 16, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Start steering when the tee gets this close to dangerous tiles (0 = only when it would actually hit)")
+MACRO_CONFIG_INT(ClAvoidDangerDebug, avoid_danger_debug, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the danger avoidance decision on screen")
+MACRO_CONFIG_INT(ClAvoidDangerStrong, avoid_danger_strong, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Strong mode: keep avoiding while hooked and predict with the real hook physics")
+MACRO_CONFIG_INT(ClAvoidDangerReleaseHook, avoid_danger_release_hook, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Strong mode: release the hook when it drags you into danger")
+MACRO_CONFIG_INT(ClAutoHeadStack, auto_head_stack, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Keep the tee balanced on top of another player's head")
+MACRO_CONFIG_INT(ClAutoBump, auto_bump, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Jump under a player above you to bump them onto your head")
+MACRO_CONFIG_INT(ClAutoHeadStackStrong, auto_head_stack_strong, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Head stack strong mode: chase the target horizontally when it moves")
+MACRO_CONFIG_INT(ClAutoHeadStackHook, auto_head_stack_hook, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Head stack strong mode: hook the target when it runs too far to keep up")
 MACRO_CONFIG_INT(ClShowTrail, show_trail, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw a fading motion trail behind your own tee")
 MACRO_CONFIG_INT(ClShowTrailLength, show_trail_length, 55, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail length (0 = shortest, 100 = longest)")
 MACRO_CONFIG_INT(ClShowTrailWidth, show_trail_width, 22, 4, 64, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail width in world units")
@@ -230,6 +244,7 @@ MACRO_CONFIG_COL(ClIslandGlowColor, cl_island_glow_color, 11785983, CFGFLAG_CLIE
 MACRO_CONFIG_INT(ClIslandCdpAutorelaunch, cl_island_cdp_autorelaunch, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Restart the netease player with the CDP debug port when it was started without one (default off; use the island's restart pill manually)")
 // ---- 自动化功能（灵动岛其他信息卡）----
 MACRO_CONFIG_INT(ClAutoSkinCopy, cl_auto_skin_copy, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Copy the victim's skin (body/feet colors) when you hammer someone")
+MACRO_CONFIG_INT(ClAutoNameCopy, cl_auto_name_copy, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Copy the victim's name (with a trailing dot) when you hammer someone")
 MACRO_CONFIG_INT(ClAutoEmoteHooked, cl_auto_emote_hooked, 0, 0, 2, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Emote when you get hooked: 0 = off, 1 = random, 2 = fixed id")
 MACRO_CONFIG_INT(ClAutoEmoteHookedId, cl_auto_emote_hooked_id, 7, -1, 15, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fixed emoticon id for cl_auto_emote_hooked (random when -1)")
 MACRO_CONFIG_INT(ClAutoEmoteHammered, cl_auto_emote_hammered, 0, 0, 2, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Emote when you get hammered: 0 = off, 1 = random, 2 = fixed id")
@@ -355,6 +370,10 @@ MACRO_CONFIG_INT(ClPlayerIndicatorDistanceOffset, cl_player_indicator_distance_o
 MACRO_CONFIG_COL(ClPlayerIndicatorColorAlive, cl_player_indicator_color_alive, 4278190335, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for alive players")
 MACRO_CONFIG_COL(ClPlayerIndicatorColorFrozen, cl_player_indicator_color_frozen, 4278255487, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for frozen players")
 MACRO_CONFIG_COL(ClPlayerIndicatorColorSafe, cl_player_indicator_color_safe, 4278190080, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for players in your team")
+
+// 自动更新
+MACRO_CONFIG_INT(ClAutoUpdate, cl_auto_update, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Check the release pages for a newer client version when the menu is open")
+MACRO_CONFIG_INT(ClAutoUpdateDebug, cl_auto_update_debug, 0, 0, 1, CFGFLAG_CLIENT, "Always pretend a newer version is available (for testing the update bar)")
 
 // more controllable dummy command
 MACRO_CONFIG_INT(ClDummyControl, cl_dummy_control, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_INSENSITIVE, "Whether you can control dummy at the same time (cl_dummy_jump, cl_dummy_fire, cl_dummy_hook)")

@@ -6,7 +6,9 @@
 #include <base/color.h>
 #include <base/dbg.h>
 #include <base/fs.h>
+#include <base/io.h>
 #include <base/log.h>
+#include <base/process.h>
 #include <base/str.h>
 #include <base/time.h>
 #include <base/vmath.h>
@@ -15,13 +17,16 @@
 #include <engine/client/updater.h>
 #include <engine/config.h>
 #include <engine/editor.h>
+#include <engine/external/json-parser/json.h>
 #include <engine/font_icons.h>
 #include <engine/friends.h>
 #include <engine/gfx/image_manipulation.h>
 #include <engine/graphics.h>
+#include <engine/http.h>
 #include <engine/keys.h>
 #include <engine/serverbrowser.h>
 #include <engine/shared/config.h>
+#include <engine/shared/json.h>
 #include <engine/storage.h>
 #include <engine/textrender.h>
 
@@ -37,6 +42,9 @@
 #include <game/client/gameclient.h>
 #include <game/client/ui_listbox.h>
 #include <game/localization.h>
+#include <game/version.h>
+
+#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
@@ -795,6 +803,381 @@ void CMenus::RenderNews(CUIRect MainView)
 	}
 }
 
+// ---------------- 自动更新：Gitee / GitHub Releases ----------------
+
+static bool UpdateVersionIsNewer(const char *pTag)
+{
+	if(!pTag || !pTag[0])
+		return false;
+	int CurMajor = 0, CurMinor = 0;
+	sscanf(GAME_RELEASE_VERSION, "%d.%d", &CurMajor, &CurMinor);
+	const char *p = pTag;
+	while(*p && (*p < '0' || *p > '9'))
+		++p;
+	int NewMajor = 0, NewMinor = 0;
+	if(sscanf(p, "%d.%d", &NewMajor, &NewMinor) < 1)
+		return false;
+	return NewMajor > CurMajor || (NewMajor == CurMajor && NewMinor > CurMinor);
+}
+
+void CMenus::UpdateStartCheck()
+{
+	m_UpdateStarted = true;
+	if(!g_Config.m_ClAutoUpdate)
+		return;
+	UpdateBeginRequest();
+}
+
+static const char *UpdateSourceUrl(int Source)
+{
+	// 先读仓库里的静态 update.json（不受 API 限流），读不到再退回 releases API
+	switch(Source)
+	{
+	case 0: return "https://gitee.com/yangwxk/LF-Client/raw/master/update.json";
+	case 1: return "https://raw.githubusercontent.com/GuangYaoO/LF-Client/main/update.json";
+	case 2: return "https://gitee.com/api/v5/repos/yangwxk/LF-Client/releases/latest";
+	default: return "https://api.github.com/repos/GuangYaoO/LF-Client/releases/latest";
+	}
+}
+
+void CMenus::UpdateBeginRequest()
+{
+	const char *pUrl = UpdateSourceUrl(m_UpdateSource);
+	m_pUpdateCheckRequest = CreateHttpRequest(pUrl);
+	m_pUpdateCheckRequest->WriteToMemory();
+	m_pUpdateCheckRequest->Timeout(CTimeout{4000, 10000, 10000, 30});
+	m_pUpdateCheckRequest->MaxResponseSize(512 * 1024);
+	m_pUpdateCheckRequest->FailOnErrorStatus(true);
+	m_pUpdateCheckRequest->HeaderString("User-Agent", "LF-Client");
+	Http()->Run(m_pUpdateCheckRequest);
+	if(g_Config.m_ClAutoUpdateDebug)
+		log_info("update", "check started (source %d): %s", m_UpdateSource, pUrl);
+	m_UpdateState = UPDATE_STATE_CHECKING;
+	m_UpdateCheckStart = time_get();
+	m_UpdateCheckFrames = 0;
+}
+
+void CMenus::UpdateTick()
+{
+	if(!m_UpdateStarted)
+	{
+		if(Client()->State() == IClient::STATE_OFFLINE)
+			UpdateStartCheck();
+		return;
+	}
+
+	if(m_UpdateState == UPDATE_STATE_CHECKING)
+	{
+		if(!m_pUpdateCheckRequest)
+			return;
+		// 超时用帧计数，避免 time_get() 单位差异把请求刚发出就判成超时
+		m_UpdateCheckFrames++;
+		const bool TimedOut = m_UpdateCheckFrames > 900;
+		const EHttpState St = m_pUpdateCheckRequest->State();
+		if(St == EHttpState::QUEUED || St == EHttpState::RUNNING)
+		{
+			if(!TimedOut)
+				return;
+			if(g_Config.m_ClAutoUpdateDebug)
+				log_info("update", "check timeout: frames=%d state=%d", m_UpdateCheckFrames, (int)St);
+		}
+		else if(St == EHttpState::DONE)
+		{
+			if(g_Config.m_ClAutoUpdateDebug)
+				log_info("update", "check done: status=%d bytes=%d", m_pUpdateCheckRequest->StatusCode(), (int)m_pUpdateCheckRequest->Size());
+			UpdateHandleJson();
+			return;
+		}
+		else
+		{
+			if(g_Config.m_ClAutoUpdateDebug)
+				log_info("update", "check error: state=%d status=%d", (int)St, m_pUpdateCheckRequest->StatusCode());
+		}
+
+		m_pUpdateCheckRequest.reset();
+		if(m_UpdateSource < 3)
+		{
+			m_UpdateSource++;
+			UpdateBeginRequest();
+		}
+		else
+		{
+			m_UpdateState = UPDATE_STATE_IDLE;
+		}
+	}
+	else if(m_UpdateState == UPDATE_STATE_IDLE && g_Config.m_ClAutoUpdateDebug && !m_UpdateDebugTriggered)
+	{
+		// 控制台临时打开调试开关时，立刻重查一次，好让更新提示出现
+		m_UpdateDebugTriggered = true;
+		m_UpdateSource = 0;
+		UpdateBeginRequest();
+	}
+	else if(m_UpdateState == UPDATE_STATE_DOWNLOADING)
+	{
+		if(!m_pUpdateDownloadRequest)
+			return;
+		m_UpdatePercent = m_pUpdateDownloadRequest->Progress();
+		if(!m_pUpdateDownloadRequest->Done())
+			return;
+
+		const bool Success = m_pUpdateDownloadRequest->State() == EHttpState::DONE;
+		m_pUpdateDownloadRequest.reset();
+		if(Success)
+		{
+			m_UpdateState = UPDATE_STATE_READY;
+			m_UpdatePercent = 100;
+			char aMsg[512];
+			str_format(aMsg, sizeof(aMsg), "新版本 %s 已下载完成。\n点「立即重启」会关掉游戏，自动替换文件后再打开。", m_aUpdateTag);
+			PopupMessage("更新已下载", aMsg, "立即重启", POPUP_NONE, &CMenus::UpdateRestartButton);
+		}
+		else
+		{
+			m_UpdateState = UPDATE_STATE_AVAILABLE;
+			m_UpdatePercent = 0;
+			PopupMessage("下载失败", "更新包没下完整，稍后再点一次「立即更新」试试。", "确定");
+		}
+	}
+}
+
+void CMenus::UpdateHandleJson()
+{
+	json_value *pRoot = m_pUpdateCheckRequest ? m_pUpdateCheckRequest->ResultJson() : nullptr;
+	m_pUpdateCheckRequest.reset();
+
+	char aTag[32] = "";
+	char aUrl[1024] = "";
+	if(pRoot && pRoot->type == json_object)
+	{
+		// 静态 update.json：version / zip
+		const char *pVersion = json_string_get(json_object_get(pRoot, "version"));
+		if(pVersion && pVersion[0])
+			str_copy(aTag, pVersion);
+		const char *pZip = json_string_get(json_object_get(pRoot, "zip"));
+		if(pZip && pZip[0])
+			str_copy(aUrl, pZip);
+
+		// releases API：tag_name / assets[]
+		if(!aTag[0])
+		{
+			const char *pTagName = json_string_get(json_object_get(pRoot, "tag_name"));
+			if(pTagName)
+				str_copy(aTag, pTagName);
+		}
+		if(!aUrl[0])
+		{
+			const json_value *pAssets = json_object_get(pRoot, "assets");
+			if(pAssets && pAssets->type == json_array)
+			{
+				for(int i = 0; i < json_array_length(pAssets); i++)
+				{
+					const json_value *pAsset = json_array_get(pAssets, i);
+					if(!pAsset || pAsset->type != json_object)
+						continue;
+					const char *pName = json_string_get(json_object_get(pAsset, "name"));
+					const char *pDownloadUrl = json_string_get(json_object_get(pAsset, "browser_download_url"));
+					if(!pName || !pDownloadUrl)
+						continue;
+					if(str_endswith_nocase(pName, ".zip") && str_find_nocase(pName, "LF-Client"))
+					{
+						str_copy(aUrl, pDownloadUrl);
+						break;
+					}
+				}
+			}
+		}
+	}
+	json_value_free(pRoot);
+
+	if(g_Config.m_ClAutoUpdateDebug)
+		log_info("update", "result: version='%s' zip='%s' newer=%d", aTag, aUrl, (int)UpdateVersionIsNewer(aTag));
+
+	if(!aTag[0] || !aUrl[0])
+	{
+		if(m_UpdateSource < 3)
+		{
+			m_UpdateSource++;
+			UpdateBeginRequest();
+		}
+		else
+		{
+			m_UpdateState = UPDATE_STATE_IDLE;
+		}
+		return;
+	}
+
+	// 信息拿到了，只是线上没有更新的版本：不用再去问别的源
+	if(!UpdateVersionIsNewer(aTag) && !g_Config.m_ClAutoUpdateDebug)
+	{
+		m_UpdateState = UPDATE_STATE_IDLE;
+		return;
+	}
+
+	str_copy(m_aUpdateTag, aTag);
+	str_copy(m_aUpdateUrl, aUrl);
+	m_UpdateState = UPDATE_STATE_AVAILABLE;
+	m_UpdatePercent = 0;
+}
+
+void CMenus::UpdateStartDownload()
+{
+	if(m_UpdateState != UPDATE_STATE_AVAILABLE || !m_aUpdateUrl[0])
+		return;
+
+	if(!Storage()->FolderExists("updates", IStorage::TYPE_SAVE))
+		Storage()->CreateFolder("updates", IStorage::TYPE_SAVE);
+
+	Storage()->GetCompletePath(IStorage::TYPE_SAVE, "updates/LF-Client_update.zip", m_aUpdateZipPath, sizeof(m_aUpdateZipPath));
+
+	m_pUpdateDownloadRequest = CreateHttpRequest(m_aUpdateUrl);
+	m_pUpdateDownloadRequest->WriteToFile(Storage(), "updates/LF-Client_update.zip", IStorage::TYPE_SAVE);
+	m_pUpdateDownloadRequest->Timeout(CTimeout{5000, 0, 20000, 60});
+	m_pUpdateDownloadRequest->FailOnErrorStatus(true);
+	m_pUpdateDownloadRequest->HeaderString("User-Agent", "LF-Client");
+	Http()->Run(m_pUpdateDownloadRequest);
+	m_UpdateState = UPDATE_STATE_DOWNLOADING;
+	m_UpdatePercent = 0;
+}
+
+void CMenus::UpdateRestartButton()
+{
+	UpdateInstallAndRestart();
+}
+
+void CMenus::UpdateInstallAndRestart()
+{
+	if(m_UpdateState != UPDATE_STATE_READY)
+		return;
+
+	// 游戏目录：DDNet.exe 的绝对路径去掉文件名
+	char aBinPath[IO_MAX_PATH_LENGTH];
+	Storage()->GetBinaryPathAbsolute("DDNet.exe", aBinPath, sizeof(aBinPath));
+	char aGameDir[IO_MAX_PATH_LENGTH];
+	str_copy(aGameDir, aBinPath);
+	char *pLastSlash = nullptr;
+	for(char *p = aGameDir; *p; p++)
+	{
+		if(*p == '\\' || *p == '/')
+			pLastSlash = p;
+	}
+	if(pLastSlash)
+		*pLastSlash = '\0';
+
+	char aExtractDir[IO_MAX_PATH_LENGTH];
+	Storage()->GetCompletePath(IStorage::TYPE_SAVE, "updates/extract", aExtractDir, sizeof(aExtractDir));
+
+	char aBatPath[IO_MAX_PATH_LENGTH];
+	Storage()->GetCompletePath(IStorage::TYPE_SAVE, "updates/apply_update.bat", aBatPath, sizeof(aBatPath));
+
+	IOHANDLE File = Storage()->OpenFile(aBatPath, IOFLAG_WRITE, IStorage::TYPE_ABSOLUTE);
+	if(!File)
+	{
+		PopupMessage("无法写入更新脚本", "游戏目录没有写入权限，请换一个可写的目录，或手动下载更新包。", "确定");
+		return;
+	}
+
+	const auto WriteLine = [&](const char *pLine) { io_write(File, pLine, str_length(pLine)); };
+	// 脚本内容保持纯 ASCII：路径全部由 %~dp0 和命令行参数给出，
+	// 避免 cmd 用 GBK 读取 UTF-8 的 bat 时中文路径变乱码。
+	WriteLine("@echo off\r\n");
+	WriteLine("setlocal\r\n");
+	WriteLine("set \"GAME=%~1\"\r\n");
+	WriteLine("set \"ZIP=%~dp0LF-Client_update.zip\"\r\n");
+	WriteLine("set \"TMP=%~dp0extract\"\r\n");
+	WriteLine(":wait\r\n");
+	WriteLine("tasklist /FI \"IMAGENAME eq DDNet.exe\" 2>nul | find /I \"DDNet.exe\" >nul\r\n");
+	WriteLine("if not errorlevel 1 (\r\n");
+	WriteLine("  ping -n 2 127.0.0.1 >nul\r\n");
+	WriteLine("  goto wait\r\n");
+	WriteLine(")\r\n");
+	WriteLine("rmdir /S /Q \"%TMP%\" 2>nul\r\n");
+	WriteLine("mkdir \"%TMP%\" 2>nul\r\n");
+	WriteLine("tar -xf \"%ZIP%\" -C \"%TMP%\"\r\n");
+	WriteLine("if errorlevel 1 goto fail\r\n");
+	WriteLine("if not exist \"%TMP%\\DDNet.exe\" goto fail\r\n");
+	WriteLine("copy /Y \"%GAME%\\DDNet.exe\" \"%GAME%\\DDNet.old.exe\" >nul 2>nul\r\n");
+	WriteLine("xcopy /Y /E /I /Q \"%TMP%\\*\" \"%GAME%\"\r\n");
+	WriteLine("if errorlevel 1 goto fail\r\n");
+	WriteLine("if not exist \"%GAME%\\DDNet.exe\" goto fail\r\n");
+	WriteLine("start \"\" \"%GAME%\\DDNet.exe\"\r\n");
+	WriteLine("del /Q \"%ZIP%\" 2>nul\r\n");
+	WriteLine("exit /b 0\r\n");
+	WriteLine(":fail\r\n");
+	WriteLine("if exist \"%GAME%\\DDNet.old.exe\" copy /Y \"%GAME%\\DDNet.old.exe\" \"%GAME%\\DDNet.exe\" >nul 2>nul\r\n");
+	WriteLine("start \"\" \"%GAME%\\DDNet.exe\"\r\n");
+	WriteLine("exit /b 1\r\n");
+	io_close(File);
+
+	const char *apArgs[] = {"/c", aBatPath, aGameDir};
+	process_execute("cmd.exe", EShellExecuteWindowState::BACKGROUND, apArgs, 3);
+	Client()->Quit();
+}
+
+void CMenus::RenderUpdateBar(CUIRect Screen)
+{
+	if(!g_Config.m_ClAutoUpdate)
+		return;
+	if(m_UpdateState != UPDATE_STATE_AVAILABLE && m_UpdateState != UPDATE_STATE_DOWNLOADING && m_UpdateState != UPDATE_STATE_READY)
+		return;
+
+	CUIRect Rest, Bar;
+	Screen.HSplitBottom(28.0f, &Rest, &Bar);
+	Bar.Draw(ColorRGBA(0.0f, 0.0f, 0.0f, 0.62f), IGraphics::CORNER_ALL, 6.0f);
+
+	CUIRect Content = Bar, ButtonRect;
+	Content.Margin(5.0f, &Content);
+	Content.VSplitRight(104.0f, &Content, &ButtonRect);
+
+	char aText[256];
+	const char *pButton = "立即下载";
+	bool ButtonActive = true;
+	if(m_UpdateState == UPDATE_STATE_AVAILABLE)
+	{
+		if(g_Config.m_ClAutoUpdateDebug && !UpdateVersionIsNewer(m_aUpdateTag))
+			str_format(aText, sizeof(aText), "发现新版本（调试：当前与 %s 相同）", m_aUpdateTag);
+		else
+			str_format(aText, sizeof(aText), "发现新版本 %s", m_aUpdateTag);
+	}
+	else if(m_UpdateState == UPDATE_STATE_DOWNLOADING)
+	{
+		str_format(aText, sizeof(aText), "正在下载更新 %d%%", m_UpdatePercent);
+		pButton = "下载中";
+		ButtonActive = false;
+	}
+	else
+	{
+		str_copy(aText, "更新已下载，重启游戏后生效");
+		pButton = "立即重启";
+	}
+
+	Ui()->DoLabel(&Content, aText, 10.0f, TEXTALIGN_ML);
+
+	// 左侧进度条，只在下载时出现
+	if(m_UpdateState == UPDATE_STATE_DOWNLOADING)
+	{
+		CUIRect Track = Content;
+		Track.VSplitRight(120.0f, &Content, &Track);
+		Track.HMargin(4.0f, &Track);
+		Track.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.15f), IGraphics::CORNER_ALL, 3.0f);
+		CUIRect Fill = Track;
+		Fill.w = Track.w * (m_UpdatePercent / 100.0f);
+		Fill.Draw(ColorRGBA(0.25f, 0.60f, 1.0f, 0.9f), IGraphics::CORNER_ALL, 3.0f);
+	}
+
+	const bool Hover = ButtonActive && Ui()->MouseHovered(&ButtonRect);
+	ButtonRect.Draw(ButtonActive ? (Hover ? ColorRGBA(0.22f, 0.58f, 0.95f, 0.95f) : ColorRGBA(0.16f, 0.42f, 0.82f, 0.9f)) : ColorRGBA(0.3f, 0.3f, 0.3f, 0.6f), IGraphics::CORNER_ALL, 4.0f);
+	Ui()->DoLabel(&ButtonRect, pButton, 9.0f, TEXTALIGN_MC);
+
+	if(!ButtonActive)
+		return;
+	if(Ui()->DoButtonLogic(&m_UpdateState, 0, &ButtonRect, BUTTONFLAG_LEFT))
+	{
+		if(m_UpdateState == UPDATE_STATE_AVAILABLE)
+			UpdateStartDownload();
+		else if(m_UpdateState == UPDATE_STATE_READY)
+			UpdateInstallAndRestart();
+	}
+}
+
 void CMenus::OnInterfacesInit(CGameClient *pClient)
 {
 	CComponentInterfaces::OnInterfacesInit(pClient);
@@ -967,6 +1350,8 @@ void CMenus::Render()
 	Ui()->MapScreen();
 	Ui()->SetMouseSlow(false);
 
+	UpdateTick();
+
 	static int s_Frame = 0;
 	if(s_Frame == 0)
 	{
@@ -1089,6 +1474,7 @@ void CMenus::Render()
 			}
 
 			RenderMenubar(TabBar, ClientState);
+			RenderUpdateBar(Screen);
 		}
 		break;
 

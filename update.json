@@ -1,7 +1,7 @@
 {
-  "version": "20.2",
-  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.2/LF-Client_20.2.zip",
-  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.2/LF-Client_20.2.zip",
-  "sha256": "9BF7BD72CF2590FC00000000000000000000000000000000000000000000000000",
+  "version": "20.3",
+  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.3/LF-Client_20.3.zip",
+  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.3/LF-Client_20.3.zip",
+  "sha256": "FFB7BB3CF8EA24DC59DEFBE128357CBBC7B721CC6CE592AB349E834215A92BE0",
   "notes": ""
 }

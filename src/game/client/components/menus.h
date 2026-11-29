@@ -27,6 +27,7 @@
 #include <game/voting.h>
 
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -246,6 +247,39 @@ protected:
 	bool m_NeedSendinfo;
 	bool m_NeedSendDummyinfo;
 
+	// 自动更新：检查 Gitee / GitHub 上的最新发行版
+public:
+	enum
+	{
+		UPDATE_STATE_IDLE = 0,
+		UPDATE_STATE_CHECKING,
+		UPDATE_STATE_AVAILABLE,
+		UPDATE_STATE_DOWNLOADING,
+		UPDATE_STATE_READY,
+	};
+	int m_UpdateState = UPDATE_STATE_IDLE;
+	bool m_UpdateStarted = false;
+	int m_UpdateSource = 0; // 0=Gitee 静态清单 1=GitHub 静态清单 2=Gitee API 3=GitHub API
+	bool m_UpdateDebugTriggered = false;
+	double m_UpdateCheckStart = 0.0;
+	int m_UpdateCheckFrames = 0;
+	int m_UpdatePercent = 0;
+	char m_aUpdateTag[32] = "";
+	char m_aUpdateUrl[1024] = "";
+	char m_aUpdateZipPath[IO_MAX_PATH_LENGTH] = "";
+	std::shared_ptr<class IHttpRequest> m_pUpdateCheckRequest;
+	std::shared_ptr<class IHttpRequest> m_pUpdateDownloadRequest;
+
+	void UpdateBeginRequest();
+	void UpdateStartCheck();
+	void UpdateTick();
+	void UpdateHandleJson();
+	void UpdateStartDownload();
+	void UpdateInstallAndRestart();
+	void UpdateRestartButton();
+	void RenderUpdateBar(CUIRect Screen);
+
+protected:
 	// for map download popup
 	int64_t m_DownloadLastCheckTime;
 	int m_DownloadLastCheckSize;

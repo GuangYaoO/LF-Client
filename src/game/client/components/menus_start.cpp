@@ -176,6 +176,59 @@ void CMenusStart::RenderStartMenu(CUIRect MainView)
 	TextRender()->SetRenderFlags(0);
 	TextRender()->SetFontPreset(EFontPreset::DEFAULT_FONT);
 
+	// ---- 自动更新：版本号旁边挂状态标记，上一行放「立即更新」按钮 ----
+	{
+		CMenus &Menus = GameClient()->m_Menus;
+		const int UpdateState = Menus.m_UpdateState;
+		if(UpdateState == CMenus::UPDATE_STATE_AVAILABLE || UpdateState == CMenus::UPDATE_STATE_DOWNLOADING || UpdateState == CMenus::UPDATE_STATE_READY)
+		{
+			// 状态标记（版本号左侧的橘红色小胶囊）
+			CUIRect Badge;
+			const float BadgeWidth = 62.0f;
+			const float BadgeHeight = 16.0f;
+			Badge.w = BadgeWidth;
+			Badge.h = BadgeHeight;
+			Badge.x = CurVersion.x + CurVersion.w - 34.0f - BadgeWidth;
+			Badge.y = CurVersion.y + (CurVersion.h - BadgeHeight) * 0.5f;
+
+			char aBadge[32] = "有新版本";
+			if(UpdateState == CMenus::UPDATE_STATE_DOWNLOADING)
+				str_copy(aBadge, "下载中");
+			else if(UpdateState == CMenus::UPDATE_STATE_READY)
+				str_copy(aBadge, "待重启");
+
+			Badge.Draw(ColorRGBA(1.0f, 0.38f, 0.12f, 0.95f), IGraphics::CORNER_ALL, 4.0f);
+			Ui()->DoLabel(&Badge, aBadge, 7.5f, TEXTALIGN_MC);
+
+			// 立即更新按钮（放在版本号上一行，终端按钮左边）
+			CUIRect UpdateButton;
+			UpdateButton.h = ConsoleButton.h;
+			UpdateButton.w = 96.0f;
+			UpdateButton.x = ConsoleButton.x - 6.0f - UpdateButton.w;
+			UpdateButton.y = ConsoleButton.y;
+
+			static CButtonContainer s_UpdateButton;
+			if(UpdateState == CMenus::UPDATE_STATE_DOWNLOADING)
+			{
+				Ui()->RenderProgressBar(UpdateButton, Menus.m_UpdatePercent / 100.0f);
+				char aBuf[64];
+				str_format(aBuf, sizeof(aBuf), "下载中 %d%%", Menus.m_UpdatePercent);
+				Ui()->DoLabel(&UpdateButton, aBuf, 8.0f, TEXTALIGN_MC);
+			}
+			else
+			{
+				const char *pLabel = UpdateState == CMenus::UPDATE_STATE_READY ? "重启更新" : "立即更新";
+				if(GameClient()->m_Menus.DoButton_Menu(&s_UpdateButton, pLabel, 0, &UpdateButton, BUTTONFLAG_LEFT, nullptr, IGraphics::CORNER_ALL, 5.0f, 0.0f, ColorRGBA(0.95f, 0.42f, 0.10f, 0.85f)))
+				{
+					if(UpdateState == CMenus::UPDATE_STATE_AVAILABLE)
+						Menus.UpdateStartDownload();
+					else if(UpdateState == CMenus::UPDATE_STATE_READY)
+						Menus.UpdateInstallAndRestart();
+				}
+			}
+		}
+	}
+
 	CUIRect VersionUpdate;
 	MainView.HSplitBottom(20.0f, nullptr, &VersionUpdate);
 	VersionUpdate.VMargin(VMargin, &VersionUpdate);
