@@ -1,4 +1,4 @@
-# LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client（基于 DDNet 20.2）
+# LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client（基于 DDNet 20.2 源码，版本 20.3）
 
 LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编译、自行加功能的 Windows 客户端。
 和官方版协议完全一致（`GAME_NETVERSION` 未改），可以直接进官方服务器，存档、皮肤、demo 与官方版通用。
@@ -55,7 +55,7 @@ LF( ͡ᵔ ͜ʖ ͡ᵔ)✧-Client —— 基于官方 DDNet 20.2 源码自行编�
 
 ## 客户端使用
 
-1. 解压 `LF-Client_20.2.zip`
+1. 解压 `LF-Client_20.3.zip`
 2. 双击文件夹里的 `DDNet.exe` 即可，无需启动脚本
 3. 首次运行生成配置目录 `%APPDATA%\DDNet`（settings、截图、下载的地图、皮肤、demo 都在这）
 4. 删掉该目录 = 恢复默认设置
