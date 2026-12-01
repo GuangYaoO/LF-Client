@@ -809,15 +809,20 @@ static bool UpdateVersionIsNewer(const char *pTag)
 {
 	if(!pTag || !pTag[0])
 		return false;
-	int CurMajor = 0, CurMinor = 0;
-	sscanf(GAME_RELEASE_VERSION, "%d.%d", &CurMajor, &CurMinor);
+	int CurMajor = 0, CurMinor = 0, CurPatch = 0;
+	sscanf(GAME_RELEASE_VERSION, "%d.%d.%d", &CurMajor, &CurMinor, &CurPatch);
 	const char *p = pTag;
 	while(*p && (*p < '0' || *p > '9'))
 		++p;
-	int NewMajor = 0, NewMinor = 0;
-	if(sscanf(p, "%d.%d", &NewMajor, &NewMinor) < 1)
+	int NewMajor = 0, NewMinor = 0, NewPatch = 0;
+	if(sscanf(p, "%d.%d.%d", &NewMajor, &NewMinor, &NewPatch) < 1)
 		return false;
-	return NewMajor > CurMajor || (NewMajor == CurMajor && NewMinor > CurMinor);
+	// 逐段比较，支持 20.5.1 这种三段版本号
+	if(NewMajor != CurMajor)
+		return NewMajor > CurMajor;
+	if(NewMinor != CurMinor)
+		return NewMinor > CurMinor;
+	return NewPatch > CurPatch;
 }
 
 void CMenus::UpdateStartCheck()
@@ -825,6 +830,48 @@ void CMenus::UpdateStartCheck()
 	m_UpdateStarted = true;
 	if(!g_Config.m_ClAutoUpdate)
 		return;
+
+	// 上次下载好了但没装（比如直接退了游戏）：启动时直接显示「重启更新」
+	{
+		const bool ZipExists = Storage()->FileExists("updates/LF-Client_update.zip", IStorage::TYPE_SAVE);
+		char aPendingTag[32] = "";
+		IOHANDLE Pending = Storage()->OpenFile("updates/pending_version.txt", IOFLAG_READ, IStorage::TYPE_SAVE);
+		if(Pending)
+		{
+			const int Read = io_read(Pending, aPendingTag, sizeof(aPendingTag) - 1);
+			if(Read > 0)
+			{
+				aPendingTag[Read] = '\0';
+				for(char *p = aPendingTag; *p; p++)
+				{
+					if(*p == '\r' || *p == '\n')
+					{
+						*p = '\0';
+						break;
+					}
+				}
+			}
+			io_close(Pending);
+		}
+
+		if(aPendingTag[0] && ZipExists && UpdateVersionIsNewer(aPendingTag))
+		{
+			str_copy(m_aUpdateTag, aPendingTag);
+			m_UpdateState = UPDATE_STATE_READY;
+			m_UpdatePercent = 100;
+			if(g_Config.m_ClAutoUpdateDebug)
+				log_info("update", "pending package ready: %s", aPendingTag);
+			return;
+		}
+
+		// 残留：包已经不在了，或者这个版本已经装上了，清掉标记
+		if(aPendingTag[0] && (!ZipExists || !UpdateVersionIsNewer(aPendingTag)))
+		{
+			Storage()->RemoveFile("updates/LF-Client_update.zip", IStorage::TYPE_SAVE);
+			Storage()->RemoveFile("updates/pending_version.txt", IStorage::TYPE_SAVE);
+		}
+	}
+
 	UpdateBeginRequest();
 }
 
@@ -926,9 +973,13 @@ void CMenus::UpdateTick()
 		{
 			m_UpdateState = UPDATE_STATE_READY;
 			m_UpdatePercent = 100;
-			char aMsg[512];
-			str_format(aMsg, sizeof(aMsg), "新版本 %s 已下载完成。\n点「立即重启」会关掉游戏，自动替换文件后再打开。", m_aUpdateTag);
-			PopupMessage("更新已下载", aMsg, "立即重启", POPUP_NONE, &CMenus::UpdateRestartButton);
+			// 记住下到的是哪个版本，退出再进游戏也能直接显示「重启更新」
+			IOHANDLE Pending = Storage()->OpenFile("updates/pending_version.txt", IOFLAG_WRITE, IStorage::TYPE_SAVE);
+			if(Pending)
+			{
+				io_write(Pending, m_aUpdateTag, str_length(m_aUpdateTag));
+				io_close(Pending);
+			}
 		}
 		else
 		{
@@ -1080,15 +1131,22 @@ void CMenus::UpdateInstallAndRestart()
 	// 避免 cmd 用 GBK 读取 UTF-8 的 bat 时中文路径变乱码。
 	WriteLine("@echo off\r\n");
 	WriteLine("setlocal\r\n");
+	WriteLine("set TRIES=0\r\n");
 	WriteLine("set \"GAME=%~1\"\r\n");
 	WriteLine("set \"ZIP=%~dp0LF-Client_update.zip\"\r\n");
 	WriteLine("set \"TMP=%~dp0extract\"\r\n");
+	WriteLine("set \"PID=%~3\"\r\n");
 	WriteLine(":wait\r\n");
-	WriteLine("tasklist /FI \"IMAGENAME eq DDNet.exe\" 2>nul | find /I \"DDNet.exe\" >nul\r\n");
-	WriteLine("if not errorlevel 1 (\r\n");
-	WriteLine("  ping -n 2 127.0.0.1 >nul\r\n");
-	WriteLine("  goto wait\r\n");
-	WriteLine(")\r\n");
+	WriteLine("set /a TRIES+=1 >nul\r\n");
+	WriteLine("tasklist /FI \"PID eq %PID%\" /NH 2>nul | find /I \"DDNet.exe\" >nul\r\n");
+	WriteLine("if errorlevel 1 goto killdone\r\n");
+	WriteLine("if %TRIES% geq 15 goto forcekill\r\n");
+	WriteLine("ping -n 2 127.0.0.1 >nul\r\n");
+	WriteLine("goto wait\r\n");
+	WriteLine(":forcekill\r\n");
+	WriteLine("taskkill /F /PID %PID% >nul 2>nul\r\n");
+	WriteLine("ping -n 2 127.0.0.1 >nul\r\n");
+	WriteLine(":killdone\r\n");
 	WriteLine("rmdir /S /Q \"%TMP%\" 2>nul\r\n");
 	WriteLine("mkdir \"%TMP%\" 2>nul\r\n");
 	WriteLine("tar -xf \"%ZIP%\" -C \"%TMP%\"\r\n");
@@ -1107,8 +1165,10 @@ void CMenus::UpdateInstallAndRestart()
 	WriteLine("exit /b 1\r\n");
 	io_close(File);
 
-	const char *apArgs[] = {"/c", aBatPath, aGameDir};
-	process_execute("cmd.exe", EShellExecuteWindowState::BACKGROUND, apArgs, 3);
+	char aPid[32];
+	str_format(aPid, sizeof(aPid), "%d", process_id());
+	const char *apArgs[] = {"/c", aBatPath, aGameDir, aPid};
+	process_execute("cmd.exe", EShellExecuteWindowState::BACKGROUND, apArgs, 4);
 	Client()->Quit();
 }
 
@@ -1145,8 +1205,8 @@ void CMenus::RenderUpdateBar(CUIRect Screen)
 	}
 	else
 	{
-		str_copy(aText, "更新已下载，重启游戏后生效");
-		pButton = "立即重启";
+		str_format(aText, sizeof(aText), "更新 %s 已下载，点「重启更新」生效", m_aUpdateTag);
+		pButton = "重启更新";
 	}
 
 	Ui()->DoLabel(&Content, aText, 10.0f, TEXTALIGN_ML);

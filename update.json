@@ -1,7 +1,7 @@
 {
-  "version": "20.5",
-  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.5/LF-Client_20.5.zip",
-  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.5/LF-Client_20.5.zip",
-  "sha256": "46BE6D4F73AA59AF34D4A2085A3552E5B98FACB48C19E0A552F74324CAA5069F",
-  "notes": "20.5：发布版移除仅本机自用功能（避让/站头/复制名字/Shift 连发），并含换歌封面修复、卡顿优化、呼吸灯强度滑条、更新页"
+  "version": "20.6",
+  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6/LF-Client_20.6.zip",
+  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6/LF-Client_20.6.zip",
+  "sha256": "DD3F578F4A322F9C03F4724C71ACB44E1F8AC1CC03AA4D7ABEAC221D17693D0D",
+  "notes": "20.6：版本号三段比较（支持 20.6.01 这种小版本）、F1 控制台显示游戏内光标、更新脚本只等自己进程并加超时兜底、下载完改为按「重启更新」按钮（退出再进仍保留）"
 }
