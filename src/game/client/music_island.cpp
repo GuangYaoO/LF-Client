@@ -3448,9 +3448,12 @@ void CMusicIsland::Render(float Width, float Height)
 			TextRender()->Text(RightEdge - TimeW, BarY - 1.5f, TimeSize, aTimeText, -1.0f);
 		}
 
-		// 画 DDNet 菜单同款光标，并隐藏 Windows 系统箭头
-		SDL_ShowCursor(SDL_DISABLE);
-		RenderTools()->RenderCursor(IslandMousePos(Width, Height), 12.0f);
+		// 画 DDNet 菜单同款光标，并隐藏 Windows 系统箭头（控制台打开时让位给系统指针）
+		if(!GameClient()->m_GameConsole.IsActive())
+		{
+			SDL_ShowCursor(SDL_DISABLE);
+			RenderTools()->RenderCursor(IslandMousePos(Width, Height), 12.0f);
+		}
 	}
 
 	// 歌词：有 QRC 就画「逐字已唱/未唱」，否则退回整行。

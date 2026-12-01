@@ -26,11 +26,14 @@
 #include <generated/client_data.h>
 
 #include <game/client/gameclient.h>
+#include <game/client/render.h>
 #include <game/client/ui.h>
 #include <game/localization.h>
 #include <game/version.h>
 
 #include <iterator>
+
+#include <SDL.h>
 
 static constexpr float FONT_SIZE = 10.0f;
 static constexpr float LINE_SPACING = 1.0f;
@@ -1189,7 +1192,11 @@ void CGameConsole::OnRender()
 		return;
 
 	if(m_ConsoleState == CONSOLE_OPEN)
+	{
 		Input()->MouseModeAbsolute();
+		// 隐藏系统箭头，下面用游戏内光标代替
+		SDL_ShowCursor(SDL_DISABLE);
+	}
 
 	float ConsoleHeightScale;
 	if(m_ConsoleState == CONSOLE_OPENING)
@@ -1637,6 +1644,18 @@ void CGameConsole::OnRender()
 		// render version
 		str_copy(aBuf, "v" GAME_VERSION " on " CONF_PLATFORM_STRING " " CONF_ARCH_STRING);
 		TextRender()->Text(ButtonBar.x + ButtonBar.w - TextRender()->TextWidth(FONT_SIZE, aBuf) - 10.0f, FONT_SIZE / 2.f, FONT_SIZE, aBuf);
+	}
+
+	// 控制台里用游戏内光标（同菜单样式），不显示 Windows 系统箭头
+	if(m_ConsoleState != CONSOLE_CLOSED)
+	{
+		SDL_ShowCursor(SDL_DISABLE);
+		// 这里已经 MapScreen 过，坐标必须是 UI 空间（高 600 那套），
+		// 用像素坐标会跟点击判定错位；也不能用 Ui()->MousePos()，控制台里它不刷新
+		const vec2 WinSize = vec2(Graphics()->WindowWidth(), Graphics()->WindowHeight());
+		const vec2 UiSize = vec2(Screen.w, Screen.h);
+		const vec2 CursorPos = Input()->NativeMousePos() / WinSize * UiSize;
+		RenderTools()->RenderCursor(CursorPos, 14.0f);
 	}
 }
 
