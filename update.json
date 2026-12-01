@@ -2,6 +2,6 @@
   "version": "20.4",
   "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.4/LF-Client_20.4.zip",
   "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.4/LF-Client_20.4.zip",
-  "sha256": "93BF4161F146C75C6818190B2DE1139D53B6A82F37AA11DDAF068600FD7B42D4",
+  "sha256": "966DE0DB6E297054B1C26C1F4B1196398E3D66BB6627D68275C4755A654C8549",
   "notes": "20.4：修复换歌后封面、性能优化、呼吸灯强度滑条、新增更新页"
 }

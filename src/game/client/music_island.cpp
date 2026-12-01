@@ -4063,7 +4063,6 @@ void CMusicIsland::UpdateAutoFeatures()
 				{&g_Config.m_ClAutoKeyHooked, &g_Config.m_ClAutoEmoteHooked, "emote-hooked", "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, &g_Config.m_ClAutoEmoteHammered, "emote-hammered", "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, &g_Config.m_ClAutoEmoteWater, "emote-water", "掉水里发表情"},
-				{&g_Config.m_ClAutoKeyShift, &g_Config.m_ClAutoEmoteShift, "emote-shift", "长按 Shift 连发"},
 				{&g_Config.m_ClAutoKeyChat, &g_Config.m_ClAutoChatEnable, "chat-reply", "聊天关键词回复"},
 				{&g_Config.m_ClAutoKeyGreet, &g_Config.m_ClAutoGreetFriend, "greet", "好友进服问好"},
 				{&g_Config.m_ClAutoKeyAutoHammer, &g_Config.m_ClAutoSwitchHammer, "auto-hammer", "自动切锤"},
@@ -4141,56 +4140,6 @@ void CMusicIsland::UpdateAutoFeatures()
 		AutoSendEmote(GameClient(), g_Config.m_ClAutoEmoteWater, g_Config.m_ClAutoEmoteWaterId);
 	}
 	s_WasFrozen = Frozen;
-
-	// 9) 长按 LeftShift 一直发，松开停
-	static double s_LastShiftMs = 0.0;
-	static double s_WheelShownMs = 0.0;
-	static bool s_WheelClosedThisPress = false;
-	const bool bShiftHeld = g_Config.m_ClAutoEmoteShift && Input()->KeyIsPressed(KEY_LSHIFT) && !GameClient()->m_Chat.IsActive();
-	if(bShiftHeld)
-	{
-		const double Now = AutoNowMs();
-		const int StartDelay = std::clamp(g_Config.m_ClAutoEmoteShiftDelay, 0, 3000);
-		// 先让轮盘留一段时间给你选表情；到时间才收起轮盘、开始发
-		if(!s_WheelClosedThisPress)
-		{
-			if(s_WheelShownMs <= 0.0)
-			{
-				s_WheelShownMs = Now;
-				s_LastShiftMs = Now - (double)StartDelay; // 轮盘一收就立刻发第一条
-			}
-			else if(Now - s_WheelShownMs >= (double)StartDelay)
-			{
-				GameClient()->m_Emoticon.SuppressWheel(true);
-				s_WheelClosedThisPress = true;
-			}
-		}
-		else
-			GameClient()->m_Emoticon.SuppressWheel(true); // 一直压制，否则按住 Shift 会又弹出来
-
-		if(s_WheelClosedThisPress)
-		{
-			const int Interval = std::clamp(g_Config.m_ClAutoEmoteShiftInterval, 30, 2000);
-			if(Now - s_LastShiftMs >= (double)Interval)
-			{
-				s_LastShiftMs = Now;
-				int Id;
-				if(g_Config.m_ClAutoEmoteShiftId < 0)
-					Id = (int)(rand() % 16); // 随机按钮打开
-				else
-					Id = GameClient()->m_Emoticon.SelectedEmote(); // 用游戏内轮盘当前悬停的表情
-				CNetMsg_Cl_Emoticon Msg;
-				Msg.m_Emoticon = std::clamp(Id, 0, 15);
-				Client()->SendPackMsgActive(&Msg, MSGFLAG_VITAL);
-			}
-		}
-	}
-	else
-	{
-		GameClient()->m_Emoticon.SuppressWheel(false);
-		s_WheelShownMs = 0.0;
-		s_WheelClosedThisPress = false;
-	}
 
 	// 11) 爱心好友进服问候
 	static bool s_SeenValid[MAX_CLIENTS];

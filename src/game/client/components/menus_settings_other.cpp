@@ -848,208 +848,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		}
 	});
 
-	// ---- 卡片 3：危险避让 ----
-	float AvoidCardHeight = 5.0f + 20.0f; // 总开关
-	if(g_Config.m_ClAvoidDanger)
-	{
-		AvoidCardHeight += 3.0f + 16.0f; // 提示
-		if(g_Config.m_ClPlayerSyncMaster && g_Config.m_ClActionMirror)
-			AvoidCardHeight += 3.0f + 16.0f; // 与动作镜像互斥的警告
-		AvoidCardHeight += 5.0f + 20.0f; // 死亡
-		AvoidCardHeight += 5.0f + 20.0f; // 深冻结
-		AvoidCardHeight += 5.0f + 20.0f; // 实时冻结
-		AvoidCardHeight += 5.0f + 20.0f; // 浅冻结
-		AvoidCardHeight += 5.0f + 20.0f; // 前瞻
-		AvoidCardHeight += 5.0f + 20.0f; // 提前量
-		AvoidCardHeight += 5.0f + 20.0f; // 强力模式
-		if(g_Config.m_ClAvoidDangerStrong)
-		{
-			AvoidCardHeight += 3.0f + 16.0f; // 强力模式说明
-			AvoidCardHeight += 5.0f + 20.0f; // 允许自动松钩
-		}
-		AvoidCardHeight += 5.0f + 20.0f; // 调试浮层
-	}
-	AvoidCardHeight += 5.0f + 16.0f; // 说明
-
-	DrawCard("避让", AvoidCardHeight, [&](CUIRect Content) {
-		CUIRect Row;
-
-		Content.HSplitTop(5.0f, nullptr, &Content);
-		Content.HSplitTop(20.0f, &Row, &Content);
-		if(DoButton_CheckBox(&g_Config.m_ClAvoidDanger, "自动避让危险水域（只改左右方向）", g_Config.m_ClAvoidDanger, &Row))
-		{
-			g_Config.m_ClAvoidDanger ^= 1;
-		}
-
-		if(g_Config.m_ClAvoidDanger)
-		{
-			Content.HSplitTop(3.0f, nullptr, &Content);
-			Content.HSplitTop(16.0f, &Row, &Content);
-			TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-			Ui()->DoLabel(&Row, "只在你即将掉进去时才介入，其余时间完全不干扰", 11.0f, TEXTALIGN_ML);
-			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-
-			if(g_Config.m_ClPlayerSyncMaster && g_Config.m_ClActionMirror)
-			{
-				Content.HSplitTop(3.0f, nullptr, &Content);
-				Content.HSplitTop(16.0f, &Row, &Content);
-				TextRender()->TextColor(1.0f, 0.6f, 0.3f, 1.0f);
-				Ui()->DoLabel(&Row, "注意：动作镜像已开启，镜像期间避让不生效（镜像优先）", 11.0f, TEXTALIGN_ML);
-				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerDeath, "避让死亡格", g_Config.m_ClAvoidDangerDeath, &Row))
-			{
-				g_Config.m_ClAvoidDangerDeath ^= 1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerDeepFreeze, "避让深冻结（钩出来也解不开）", g_Config.m_ClAvoidDangerDeepFreeze, &Row))
-			{
-				g_Config.m_ClAvoidDangerDeepFreeze ^= 1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerLiveFreeze, "避让实时冻结（离开自动解冻）", g_Config.m_ClAvoidDangerLiveFreeze, &Row))
-			{
-				g_Config.m_ClAvoidDangerLiveFreeze ^= 1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerFreeze, "避让浅冻结（冻 3 秒）", g_Config.m_ClAvoidDangerFreeze, &Row))
-			{
-				g_Config.m_ClAvoidDangerFreeze ^= 1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			char aLookaheadBuf[96];
-			str_format(aLookaheadBuf, sizeof(aLookaheadBuf), "提前量（%d tick，约 %.0fms）", g_Config.m_ClAvoidDangerLookahead, (float)g_Config.m_ClAvoidDangerLookahead * 1000.0f / 50.0f);
-			Ui()->DoLabel(&Row, aLookaheadBuf, 12.0f, TEXTALIGN_ML);
-			CUIRect SliderArea = Row;
-			SliderArea.x += 240.0f;
-			SliderArea.w -= 240.0f;
-			static int s_AvoidLookaheadSliderId = 0;
-			float LookaheadVal = (float)(g_Config.m_ClAvoidDangerLookahead - 1) / 39.0f;
-			LookaheadVal = Ui()->DoScrollbarH(&s_AvoidLookaheadSliderId, &SliderArea, LookaheadVal);
-			g_Config.m_ClAvoidDangerLookahead = std::clamp(round_to_int(LookaheadVal * 39.0f) + 1, 1, 40);
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			char aMarginBuf[96];
-			str_format(aMarginBuf, sizeof(aMarginBuf), "提前量（离水 %d 单位就开始躲，0 = 只挡真会撞的）", g_Config.m_ClAvoidDangerMargin);
-			Ui()->DoLabel(&Row, aMarginBuf, 12.0f, TEXTALIGN_ML);
-			CUIRect MarginArea = Row;
-			MarginArea.x += 340.0f;
-			MarginArea.w -= 340.0f;
-			static int s_AvoidMarginSliderId = 0;
-			float MarginVal = (float)g_Config.m_ClAvoidDangerMargin / 16.0f;
-			MarginVal = Ui()->DoScrollbarH(&s_AvoidMarginSliderId, &MarginArea, MarginVal);
-			g_Config.m_ClAvoidDangerMargin = std::clamp(round_to_int(MarginVal * 16.0f), 0, 16);
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerStrong, "强力模式（钩住时也生效）", g_Config.m_ClAvoidDangerStrong, &Row))
-			{
-				g_Config.m_ClAvoidDangerStrong ^= 1;
-			}
-
-			if(g_Config.m_ClAvoidDangerStrong)
-			{
-				Content.HSplitTop(3.0f, nullptr, &Content);
-				Content.HSplitTop(16.0f, &Row, &Content);
-				TextRender()->TextColor(0.6f, 0.7f, 1.0f, 1.0f);
-				Ui()->DoLabel(&Row, "关掉只影响钩住时是否生效，不改变避让强度", 11.0f, TEXTALIGN_ML);
-				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-
-				Content.HSplitTop(5.0f, nullptr, &Content);
-				Content.HSplitTop(20.0f, &Row, &Content);
-				if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerReleaseHook, "钩子会把你拽进去时自动松钩", g_Config.m_ClAvoidDangerReleaseHook, &Row))
-				{
-					g_Config.m_ClAvoidDangerReleaseHook ^= 1;
-				}
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAvoidDangerDebug, "显示判定浮层（排查用）", g_Config.m_ClAvoidDangerDebug, &Row))
-			{
-				g_Config.m_ClAvoidDangerDebug ^= 1;
-			}
-		}
-
-		Content.HSplitTop(5.0f, nullptr, &Content);
-		Content.HSplitTop(16.0f, &Row, &Content);
-		TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-		Ui()->DoLabel(&Row, "跳跃可以越过危险区，不会误判", 11.0f, TEXTALIGN_ML);
-		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-	});
-
-	// ---- 卡片：站头辅助 ----
-	{
-		float HeadHeight = (5.0f + 20.0f) * 2.0f; // 站头 + 顶人
-		if(g_Config.m_ClAutoHeadStack)
-		{
-			HeadHeight += 5.0f + 20.0f; // 强力模式
-			if(g_Config.m_ClAutoHeadStackStrong)
-				HeadHeight += 3.0f + 16.0f; // 说明
-			HeadHeight += (3.0f + 16.0f) * 2.0f; // 两行提示
-		}
-
-		DrawCard("站头", HeadHeight, [&](CUIRect Content) {
-			CUIRect Row;
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAutoHeadStack, "自动站在别人头上（保持左右平衡）", g_Config.m_ClAutoHeadStack, &Row))
-			{
-				g_Config.m_ClAutoHeadStack ^= 1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAutoBump, "把头顶上的人顶起来（让对方站到自己头上）", g_Config.m_ClAutoBump, &Row))
-			{
-				g_Config.m_ClAutoBump ^= 1;
-			}
-
-			if(g_Config.m_ClAutoHeadStack)
-			{
-				Content.HSplitTop(5.0f, nullptr, &Content);
-				Content.HSplitTop(20.0f, &Row, &Content);
-				if(DoButton_CheckBox(&g_Config.m_ClAutoHeadStackStrong, "强力模式（他动我也跟着动）", g_Config.m_ClAutoHeadStackStrong, &Row))
-				{
-					g_Config.m_ClAutoHeadStackStrong ^= 1;
-				}
-
-				if(g_Config.m_ClAutoHeadStackStrong)
-				{
-					Content.HSplitTop(3.0f, nullptr, &Content);
-					Content.HSplitTop(16.0f, &Row, &Content);
-					TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-					Ui()->DoLabel(&Row, "空中最高 5 单位/tick，对方全速跑动时只能尽量跟随", 11.0f, TEXTALIGN_ML);
-					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-				}
-
-				Content.HSplitTop(3.0f, nullptr, &Content);
-				Content.HSplitTop(16.0f, &Row, &Content);
-				TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-				Ui()->DoLabel(&Row, "优先站「玩家同步」选中的玩家，他不在脚下就自动找最近的人", 11.0f, TEXTALIGN_ML);
-				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-
-				Content.HSplitTop(3.0f, nullptr, &Content);
-				Content.HSplitTop(16.0f, &Row, &Content);
-				TextRender()->TextColor(1.0f, 0.6f, 0.3f, 1.0f);
-				Ui()->DoLabel(&Row, "只在头顶这一带接管方向键，其他时候完全不干预", 11.0f, TEXTALIGN_ML);
-				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
-			}
-		});
-	}
 
 	}
 	if(s_Tab == 2)
@@ -1129,7 +927,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 	// ---- 卡片：自动化 · 长按与聊天 ----
 	{
-		const float ChatHeight = (5.0f + 20.0f) * 9.0f;
+		const float ChatHeight = (5.0f + 20.0f) * 5.0f;
 		static char s_aKeywordBuf[64];
 		static char s_aReplyBuf[128];
 		static char s_aGreetBuf[128];
@@ -1147,31 +945,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 		DrawCard("聊天", ChatHeight, [&](CUIRect Content) {
 			CUIRect Row;
-			static CButtonContainer s_ShiftRandomBtn;
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			{
-				CUIRect Left, Right;
-				Row.VSplitRight(70.0f, &Left, &Right);
-				if(DoButton_CheckBox(&g_Config.m_ClAutoEmoteShift, "长按 LeftShift 一直发表情", g_Config.m_ClAutoEmoteShift, &Left))
-					g_Config.m_ClAutoEmoteShift ^= 1;
-				const bool bRandom = g_Config.m_ClAutoEmoteShiftId < 0;
-				if(DoButton_Menu(&s_ShiftRandomBtn, bRandom ? "随机 ✓" : "随机", bRandom ? 1 : 0, &Right))
-					g_Config.m_ClAutoEmoteShiftId = bRandom ? 0 : -1;
-			}
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			Ui()->DoLabel(&Row, "表情来源：按住 Shift 打开轮盘，悬停在哪个就连续发哪个", 14.0f, TEXTALIGN_ML);
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			Ui()->DoScrollbarOption(&g_Config.m_ClAutoEmoteShiftInterval, &g_Config.m_ClAutoEmoteShiftInterval, &Row, "间隔", 30, 2000, &CUi::ms_LinearScrollbarScale, 0u, " ms");
-
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
-			Ui()->DoScrollbarOption(&g_Config.m_ClAutoEmoteShiftDelay, &g_Config.m_ClAutoEmoteShiftDelay, &Row, "开头发送延迟", 0, 3000, &CUi::ms_LinearScrollbarScale, 0u, " ms");
-
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
 			if(DoButton_CheckBox(&g_Config.m_ClAutoChatEnable, "聊天关键词自动回复", g_Config.m_ClAutoChatEnable, &Row))
@@ -1860,7 +1633,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				{&g_Config.m_ClAutoKeyHooked, "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, "掉水里发表情"},
-				{&g_Config.m_ClAutoKeyShift, "长按 Shift 连发"},
 				{&g_Config.m_ClAutoKeyChat, "聊天关键词回复"},
 				{&g_Config.m_ClAutoKeyGreet, "好友进服问好"},
 				{&g_Config.m_ClAutoKeyAutoHammer, "自动切锤开关"},
