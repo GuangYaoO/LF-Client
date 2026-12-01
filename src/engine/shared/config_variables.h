@@ -241,7 +241,6 @@ MACRO_CONFIG_STR(ClAutoChatReply, cl_auto_chat_reply, 127, "", CFGFLAG_CLIENT | 
 MACRO_CONFIG_INT(ClAutoGreetFriend, cl_auto_greet_friend, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Greet friends (friend list entries) when they join the server")
 MACRO_CONFIG_INT(ClAutoChatEnable, cl_auto_chat_enable, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Enable the keyword auto reply (needs cl_auto_chat_keyword and cl_auto_chat_reply)")
 MACRO_CONFIG_INT(ClAutoKeySkin, cl_auto_key_skin, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle skin copying on hammer hit (0 = unbound)")
-MACRO_CONFIG_INT(ClAutoKeyName, cl_auto_key_name, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle name copying on hammer hit (0 = unbound)")
 MACRO_CONFIG_INT(ClAutoKeyHooked, cl_auto_key_hooked, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle the hooked emoticon (0 = unbound)")
 MACRO_CONFIG_INT(ClAutoKeyHammered, cl_auto_key_hammered, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle the hammered emoticon (0 = unbound)")
 MACRO_CONFIG_INT(ClAutoKeyWater, cl_auto_key_water, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle the water emoticon (0 = unbound)")
