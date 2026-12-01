@@ -27,6 +27,8 @@ struct SMusicCdpState
 	long long m_ReadTick = 0; // 最近一次成功读到的时刻（判断数据是否过期用这个）
 	char m_aCurLine[256] = "";  // 网易云自己高亮的歌词当前句（没有就是空）
 	char m_aNextLine[256] = ""; // 下一句
+	char m_aCoverUrl[512] = ""; // 播放器正在显示的封面图地址（网易云自己加载好的那张）
+	char m_aSongId[32] = "";   // 当前播放的网易云歌曲 id（拿它去 song/detail 取封面最准）
 };
 
 // 启动/停止后台轮询线程（重复调用安全）

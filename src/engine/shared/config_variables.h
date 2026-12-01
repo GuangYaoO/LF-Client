@@ -374,6 +374,8 @@ MACRO_CONFIG_COL(ClPlayerIndicatorColorSafe, cl_player_indicator_color_safe, 427
 // 自动更新
 MACRO_CONFIG_INT(ClAutoUpdate, cl_auto_update, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Check the release pages for a newer client version when the menu is open")
 MACRO_CONFIG_INT(ClAutoUpdateDebug, cl_auto_update_debug, 0, 0, 1, CFGFLAG_CLIENT, "Always pretend a newer version is available (for testing the update bar)")
+MACRO_CONFIG_INT(ClMusicDebug, cl_music_debug, 0, 0, 1, CFGFLAG_CLIENT, "Write music island / cover diagnostics to auto_debug.log (off by default: it writes to disk on every hit)")
+MACRO_CONFIG_INT(ClIslandGlowStrength, cl_island_glow_strength, 60, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Breathing glow intensity of the dynamic island (0 = invisible, 100 = strongest)")
 
 // more controllable dummy command
 MACRO_CONFIG_INT(ClDummyControl, cl_dummy_control, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_INSENSITIVE, "Whether you can control dummy at the same time (cl_dummy_jump, cl_dummy_fire, cl_dummy_hook)")

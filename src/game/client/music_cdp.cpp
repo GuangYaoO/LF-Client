@@ -564,16 +564,35 @@ namespace
 	// 读进度滑条 + 歌词当前句：value=当前秒数，max=总秒数；
 	// 再顺手取 ul.lyric 里带 current 的那一行 —— 那是网易云自己高亮的一句，
 	// 和音频严格对齐，比我们自己按 LRC 时间轴去算是准的。
-	bool ReadPosition(SOCKET S, long long *pPosMs, long long *pDurMs, char *pCurLine, int CurSize, char *pNextLine, int NextSize)
+	bool ReadPosition(SOCKET S, long long *pPosMs, long long *pDurMs, char *pCurLine, int CurSize, char *pNextLine, int NextSize, char *pCoverUrl, int CoverSize, char *pSongId, int SongSize)
 	{
 		static const char s_aExpr[] =
+			// 第 5 段是播放器当前显示的那张封面（网易云自己已经加载好的图），
+			// 直接从 DOM 里取，比拿歌名去搜索接口碰运气稳得多。
 			"(()=>{const s=document.querySelector('input[type=range]');"
 			"const ul=document.querySelector('ul.lyric');const lis=ul?ul.children:[];"
 			"let c='',n='';for(let i=0;i<lis.length;i++){"
 			"if((' '+lis[i].className+' ').indexOf(' current ')>=0){c=lis[i].textContent;"
 			"if(i+1<lis.length)n=lis[i+1].textContent;break}}"
 			"const clean=t=>(t||'').split('|').join('/').trim().slice(0,120);"
-			"return (s?s.value:'NONE')+'|'+(s?s.max:'0')+'|'+clean(c)+'|'+clean(n)})()";
+			"let cu='';const im=document.images;"
+			"for(let i=0;i<im.length;i++){const v=im[i].currentSrc||im[i].src||'';"
+			"if(v.indexOf('126.net')>=0||v.indexOf('qqmusic')>=0||v.indexOf('y.qq.com')>=0){"
+			"cu=v.slice(0,300);if(im[i].width>=60)break}}"
+			// 第 6 段：当前歌曲的网易云 id。播放器链接里带 song?id=xxx，
+			// 用 id 去 song/detail 拿封面比拿歌名去搜准得多，也不依赖 CEF 缓存键。
+			// 必须先找底部播放条里的链接：整页第一个 song?id= 往往是播放列表里的某一首，
+			// 拿它当「当前歌曲」就会一首歌封面用到天荒地老。
+			"let sid='';const sels=['.m-playbar a[href*=song]','#g_player a[href*=song]','.m-playbar a[href]','#g_player a[href]'];"
+			"for(let q=0;q<sels.length&&!sid;q++){const a=document.querySelector(sels[q]);if(!a)continue;"
+			"const h=a.getAttribute('href')||'';const k=h.indexOf('id=');"
+			"if(k>=0){const t=h.slice(k+3).split('&')[0];if(t&&t.length<20){const d=t.replace(/[0-9]/g,'');if(d.length===0)sid=t}}}"
+			"if(!sid){const loc=location.href+' '+(location.hash||'');const k=loc.indexOf('id=');"
+			"if(k>=0){const t=loc.slice(k+3).split('&')[0].split(' ')[0];if(t&&t.length<20&&t.replace(/[0-9]/g,'').length===0)sid=t}}"
+			"if(!sid){const as=document.querySelectorAll('a[href]');"
+			"for(let i=0;i<as.length;i++){const h=as[i].getAttribute('href')||'';const k=h.indexOf('song?id=');"
+			"if(k>=0){const t=h.slice(k+8).split('&')[0];if(t&&t.length<20&&t.replace(/[0-9]/g,'').length===0){sid=t;break}}}}"
+			"return (s?s.value:'NONE')+'|'+(s?s.max:'0')+'|'+clean(c)+'|'+clean(n)+'|'+cu+'|'+sid})()";
 		char aMsg[256 + (int)sizeof(s_aExpr) * 2];
 		snprintf(aMsg, sizeof(aMsg),
 			"{\"id\":1,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"%s\",\"returnByValue\":true}}",
@@ -634,6 +653,10 @@ namespace
 			pCurLine[0] = 0;
 		if(pNextLine && NextSize > 0)
 			pNextLine[0] = 0;
+		if(pCoverUrl && CoverSize > 0)
+			pCoverUrl[0] = 0;
+		if(pSongId && SongSize > 0)
+			pSongId[0] = 0;
 		const char *pCur = StrFind(pBar + 1, "|");
 		if(pCur)
 		{
@@ -656,6 +679,51 @@ namespace
 						pNextLine[k] = pNext2[k];
 					pNextLine[NextLen] = 0;
 				}
+			}
+			// 第 5 段：封面地址（可能拿不到），第 6 段：歌曲 id
+			if(pNext)
+			{
+				const char *pCover = StrFind(pNext + 1, "|");
+				if(pCover && pCoverUrl && CoverSize > 1)
+				{
+					const char *pCoverStart = pCover + 1;
+					const char *pCoverEnd = StrFind(pCoverStart, "|");
+					const int CoverLen = pCoverEnd ? (int)(pCoverEnd - pCoverStart) : StrLength(pCoverStart);
+					if(CoverLen > 0 && CoverLen < CoverSize)
+					{
+						for(int k = 0; k < CoverLen; k++)
+							pCoverUrl[k] = pCoverStart[k];
+						pCoverUrl[CoverLen] = 0;
+					}
+					if(pCoverEnd && pSongId && SongSize > 1)
+					{
+						const char *pSid = pCoverEnd + 1;
+						const int SidLen = StrLength(pSid);
+						if(SidLen > 0 && SidLen < SongSize)
+						{
+							for(int k = 0; k < SidLen; k++)
+								pSongId[k] = pSid[k];
+							pSongId[SidLen] = 0;
+						}
+					}
+				}
+			}
+		}
+		// 兜底：任何一段里残留的 '|' 都截掉，封面地址再长也绝不会漏进歌词里显示出来
+		for(int k = 0; pCurLine[k] && k + 1 < CurSize; k++)
+		{
+			if(pCurLine[k] == '|')
+			{
+				pCurLine[k] = 0;
+				break;
+			}
+		}
+		for(int k = 0; pNextLine && pNextLine[k] && k + 1 < NextSize; k++)
+		{
+			if(pNextLine[k] == '|')
+			{
+				pNextLine[k] = 0;
+				break;
 			}
 		}
 		return true;
@@ -724,7 +792,9 @@ namespace
 				long long PosMs = 0, DurMs = 0;
 				char aCurLine[256] = "";
 				char aNextLine[256] = "";
-				if(ReadPosition(S, &PosMs, &DurMs, aCurLine, sizeof(aCurLine), aNextLine, sizeof(aNextLine)))
+				char aCoverUrl[512] = "";
+				char aSongId[32] = "";
+				if(ReadPosition(S, &PosMs, &DurMs, aCurLine, sizeof(aCurLine), aNextLine, sizeof(aNextLine), aCoverUrl, sizeof(aCoverUrl), aSongId, sizeof(aSongId)))
 				{
 					const long long ReadTick = NowMs();
 					// 发布给主线程的时间戳必须用 time_get() 的纳秒单位，主线程据此外推
@@ -797,6 +867,8 @@ namespace
 					Snap.m_Playing = (ReadTick - ChangeTickMs) < 2200;
 					StrCopy(Snap.m_aCurLine, aCurLine, sizeof(Snap.m_aCurLine));
 					StrCopy(Snap.m_aNextLine, aNextLine, sizeof(Snap.m_aNextLine));
+					StrCopy(Snap.m_aCoverUrl, aCoverUrl, sizeof(Snap.m_aCoverUrl));
+					StrCopy(Snap.m_aSongId, aSongId, sizeof(Snap.m_aSongId));
 					LastPos = PosMs;
 				}
 				else

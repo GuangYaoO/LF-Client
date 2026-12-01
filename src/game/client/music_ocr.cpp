@@ -294,7 +294,9 @@ static void WorkerLoop()
 			continue;
 		}
 		CaptureAndRecognize();
-		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+		// 每次都要整窗 PrintWindow + 全图反色 + OCR，1.5 秒一次在跑图时纯属白白抢 CPU。
+		// 歌词同步本身是按行对齐的，4 秒一次的校正完全够用。
+		std::this_thread::sleep_for(std::chrono::milliseconds(4000));
 	}
 }
 

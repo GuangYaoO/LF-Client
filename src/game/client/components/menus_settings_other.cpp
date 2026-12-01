@@ -150,8 +150,8 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	static int s_KeyPickerScroll = 0;
 	static bool s_AddCmdOpen = false; // 「＋ 添加指令」小窗口
 	static bool s_aWaitingKey[9];
-	static CButtonContainer s_aTabButtons[6];
-	const char *apTabNames[] = {"外观", "跟随", "社交", "显示", "按键", "灵动岛"};
+	static CButtonContainer s_aTabButtons[7];
+	const char *apTabNames[] = {"外观", "跟随", "社交", "显示", "按键", "灵动岛", "更新"};
 	const ColorRGBA aTabColors[] = {
 		ColorRGBA(0.42f, 0.62f, 1.00f, 1.0f), // 外观：蓝
 		ColorRGBA(0.44f, 0.90f, 0.62f, 1.0f), // 跟随：绿
@@ -159,17 +159,18 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		ColorRGBA(0.78f, 0.58f, 1.00f, 1.0f), // 显示：紫
 		ColorRGBA(0.38f, 0.86f, 0.94f, 1.0f), // 按键：青
 		ColorRGBA(1.00f, 0.56f, 0.74f, 1.0f), // 灵动岛：粉
+		ColorRGBA(1.00f, 0.80f, 0.42f, 1.0f), // 更新：金
 	};
 	{
 		CUIRect TabBar;
 		MainView.HSplitTop(32.0f, &TabBar, &MainView);
 		const float TabGap = 8.0f;
-		const float TabWidth = (TabBar.w - TabGap * 5.0f) / 6.0f;
-		for(int i = 0; i < 6; i++)
+		const float TabWidth = (TabBar.w - TabGap * 6.0f) / 7.0f;
+		for(int i = 0; i < 7; i++)
 		{
 			CUIRect Tab;
 			TabBar.VSplitLeft(TabWidth, &Tab, &TabBar);
-			if(i < 5)
+			if(i < 6)
 				TabBar.VSplitLeft(TabGap, nullptr, &TabBar);
 			const bool Hovered = Ui()->MouseHovered(&Tab);
 			if(Ui()->DoButtonLogic(&s_aTabButtons[i], i, &Tab, BUTTONFLAG_LEFT))
@@ -496,8 +497,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClAutoNameCopy, "锤击别人时复制名字（后面加 .）", g_Config.m_ClAutoNameCopy, &Row))
-				g_Config.m_ClAutoNameCopy ^= 1;
 		});
 	}
 
@@ -1389,7 +1388,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 		// ---- 卡片：灵动岛本体 ----
 		{
-			const float IslandHeight = (5.0f + 20.0f) * 4.0f + (5.0f + 22.0f) + 20.0f + 3.0f + 16.0f;
+			const float IslandHeight = (5.0f + 20.0f) * 4.0f + (5.0f + 22.0f) + 20.0f + 20.0f + 3.0f + 16.0f;
 			static bool s_WaitingIslandKey = false;
 			static CButtonContainer s_IslandGlowColorButton;
 			DrawCard("灵动岛", IslandHeight, [&](CUIRect Content) {
@@ -1492,9 +1491,14 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				if(g_Config.m_ClIslandGlow)
 				{
 					DoLine_ColorPicker(&s_IslandGlowColorButton, 20.0f, 14.0f, 5.0f, &Content, "呼吸灯颜色", &g_Config.m_ClIslandGlowColor, color_cast<ColorRGBA>(ColorHSLA((unsigned)11785983, false)), false);
+					// 光晕厚薄/亮度：0 看不见，100 最亮最宽（层数不变，不影响帧率）
+					Content.HSplitTop(5.0f, nullptr, &Content);
+					Content.HSplitTop(20.0f, &Row, &Content);
+					Ui()->DoScrollbarOption(&g_Config.m_ClIslandGlowStrength, &g_Config.m_ClIslandGlowStrength, &Row, "呼吸灯强度", 0, 100, &CUi::ms_LinearScrollbarScale, 0u, "%");
 				}
 				else
 				{
+					Content.HSplitTop(20.0f, nullptr, &Content);
 					Content.HSplitTop(20.0f, nullptr, &Content);
 				}
 
@@ -1558,13 +1562,99 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	}
 
 
+	if(s_Tab == 6)
+	{
+		Accent = aTabColors[6];
+
+		// ---- 开源地址：Gitee / GitHub 两个按钮 ----
+		DrawWidePanel(84.0f, [&](CUIRect Content) {
+			CUIRect TitleRect, Body;
+			Content.HSplitTop(18.0f, &TitleRect, &Body);
+			TextRender()->TextColor(0.95f, 0.97f, 1.0f, 1.0f);
+			Ui()->DoLabel(&TitleRect, "LF-Client 地址", 14.0f, TEXTALIGN_ML);
+			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+			Body.HSplitTop(6.0f, nullptr, &Body);
+			CUIRect LinkRow, GiteeRow, GhRow;
+			Body.HSplitTop(22.0f, &LinkRow, &Body);
+			LinkRow.VSplitMid(&GiteeRow, &GhRow, 10.0f);
+
+			static CButtonContainer s_GiteeButton, s_GitHubButton;
+
+			const bool GiteeHovered = Ui()->MouseHovered(&GiteeRow);
+			if(Ui()->DoButtonLogic(&s_GiteeButton, 0, &GiteeRow, BUTTONFLAG_LEFT))
+				Client()->ViewLink("https://gitee.com/yangwxk/LF-Client");
+			GiteeRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GiteeHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+			Ui()->DoLabel(&GiteeRow, "Gitee（国内）", 11.0f, TEXTALIGN_MC);
+
+			const bool GitHovered = Ui()->MouseHovered(&GhRow);
+			if(Ui()->DoButtonLogic(&s_GitHubButton, 0, &GhRow, BUTTONFLAG_LEFT))
+				Client()->ViewLink("https://github.com/GuangYaoO/LF-Client");
+			GhRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GitHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+			Ui()->DoLabel(&GhRow, "GitHub", 11.0f, TEXTALIGN_MC);
+		});
+
+		// ---- 版本更新：只写要点，详情看仓库 Release ----
+		struct SChangelog
+		{
+			const char *pVer;
+			const char *apLines[3];
+		};
+		const SChangelog aLog[] = {
+			{"20.3", {"灵动岛音乐播放器：封面 / 逐句歌词 / 进度条（网易云、QQ）", "修复换歌后封面读不到，改走歌曲 id 取值", "设置新增「呼吸灯强度」滑条；去掉热路径上的调试写盘"}},
+			{"20.2", {"灵动岛上线：时钟、闯关时间、帧率、在线人数、延迟", "游戏内自动更新（检查、下载、替换）", "104 键 + 鼠标侧键绑定，键位设置改为点击弹窗"}},
+			{"20.1", {"设置页改卡片布局，顶部胶囊显示计时与本地时间", "界面细化：滚动、描边、强调色"}},
+		};
+		const int LogCount = (int)(sizeof(aLog) / sizeof(aLog[0]));
+
+		DrawWidePanel(12.0f + 18.0f + 6.0f + (float)LogCount * 72.0f + 10.0f, [&](CUIRect Content) {
+			CUIRect TitleRect, Body;
+			Content.HSplitTop(18.0f, &TitleRect, &Body);
+			TextRender()->TextColor(1.0f, 0.92f, 0.78f, 1.0f);
+			Ui()->DoLabel(&TitleRect, "版本更新", 14.0f, TEXTALIGN_ML);
+			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+			Body.HSplitTop(6.0f, nullptr, &Body);
+			for(int i = 0; i < LogCount; i++)
+			{
+				CUIRect Head, Line;
+				Body.HSplitTop(16.0f, &Head, &Body);
+				// 版本号做个小标签，比纯文字好认
+				CUIRect Tag;
+				Tag.w = 34.0f;
+				Tag.h = 13.0f;
+				Tag.x = Head.x;
+				Tag.y = Head.y + 1.0f;
+				Tag.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.28f), IGraphics::CORNER_ALL, 3.0f);
+				TextRender()->TextColor(1.0f, 0.92f, 0.78f, 1.0f);
+				Ui()->DoLabel(&Tag, aLog[i].pVer, 10.0f, TEXTALIGN_MC);
+
+				Body.HSplitTop(3.0f, nullptr, &Body);
+				for(int j = 0; j < 3; j++)
+				{
+					if(!aLog[i].apLines[j])
+						break;
+					Body.HSplitTop(15.0f, &Line, &Body);
+					TextRender()->TextColor(0.72f, 0.78f, 0.88f, 1.0f);
+					char aLin[256];
+					str_format(aLin, sizeof(aLin), "· %s", aLog[i].apLines[j]);
+					TextRender()->Text(Line.x + 4.0f, Line.y + 1.0f, 10.0f, aLin, -1.0f);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+				}
+				Body.HSplitTop(8.0f, nullptr, &Body);
+			}
+		});
+	}
+
 	if(s_Tab == 4)
 	{
 		Accent = aTabColors[4];
 
 		// 点某个键 -> 弹出该键的绑定；弹窗打开时屏蔽下面的按钮，避免一次点击触发两处
-			static CButtonContainer s_aKeyCapButtons[6][24];
-			static CButtonContainer s_aMouseButtons[5];
+		static CButtonContainer s_aKeyCapButtons[6][24];
+		static CButtonContainer s_aMouseButtons[5];
 			const bool PopupOpen = s_PopupKey >= KEY_FIRST && s_PopupKey < KEY_LAST;
 
 			// ---- 键盘 / 鼠标示意图：标准 104 键全尺寸键盘（含导航区、小键盘）+ 鼠标左右键 / 滚轮 / 两个侧键 ----

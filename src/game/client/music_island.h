@@ -105,7 +105,8 @@ private:
 
 	/** 推进歌词状态机并按进度更新当前显示行。 */
 	void StartCoverFetchQQ(const char *pAlbumMid);
-	void UpdateLyricState(const char *pTitle, const char *pArtist, int ElapsedSec);
+	// 直接用地址下载封面（网易云 CDP 里读到的播放器封面图），不依赖歌名搜索
+	void StartCoverFetchDirect(const char *pUrl, const char *pSongName);	void UpdateLyricState(const char *pTitle, const char *pArtist, int ElapsedSec);
 	void LyricSearchQQ(const char *pTitle);
 	void LyricFetchQQ(const char *pSongMid);
 	void LyricFetchQrc(int SongId);

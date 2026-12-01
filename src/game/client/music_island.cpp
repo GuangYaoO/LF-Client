@@ -155,12 +155,30 @@ static int64_t s_SongDurationMs = 0;
 static char s_aCoverPendingId[32] = "";
 static char s_aCoverPendingName[256] = "";
 static bool s_CoverPendingQQ = false; // 待重试的这份封面走 QQ 直连图床
+static char s_aCoverUrlLast[512] = ""; // 最近一次从 CDP 拿到的封面地址（判重）
+static char s_aCoverSongIdLast[32] = ""; // 最近一次「认下来的」歌曲 id（判重）
+static char s_aCoverSongIdSeen[32] = ""; // 正在观察中的歌曲 id（换歌瞬间 DOM 还是旧的，要连续读到才认）
+static int s_CoverSongIdSeenCount = 0;
+static bool s_CoverDirectActive = false; // 当前这次封面抓取走的是 CDP 直连地址
+static double s_CoverStaleAt = 0.0;    // 换歌后旧图还能挂多久（避免一闪就空白）
 // 当前识别到的纯歌名。挪到文件作用域是为了让封面抓取知道「这张封面是给哪首歌的」，
 // 避免用搜索结果里的歌名去和播放器标题比，比不一致就把刚下好的封面当成旧图卸掉。
 static char s_aLastTitle[256] = "";
 static char s_aCoverLastId[32] = "";     // 最近一次抓取的 song id（重试用）
 static int s_CoverTries = 0;             // 已失败次数（退避用）
 static int64_t s_CoverRetryAt = 0;       // 下次允许重试的时间点
+
+// 总时长的兜底：CDP（页面不在地词页/没连上）、SMTC（QQ 没开系统媒体会话）、
+// song/detail（歌名对不上被拒）三条路都可能拿不到时长，这时用歌词最后一句的时刻 + 4 秒估算，
+// 否则进度条和时间整块不画，看上去就是「没有进度条」。
+static int64_t EffectiveSongDurationMs()
+{
+	if(s_SongDurationMs > 0)
+		return s_SongDurationMs;
+	if(s_vLyricLines.size() >= 2)
+		return s_vLyricLines.back().m_TimeMs + 4000;
+	return 0;
+}
 static bool s_CoverCacheQQ = false;      // 当前这份封面来自 QQ（缓存文件名前缀不同）
 static bool s_IsPlaying = false;
 
@@ -707,6 +725,7 @@ void CMusicIsland::StartCoverFetch(const char *pSongId, const char *pSongName)
 	if(!s_pLyricHttp || !pSongId[0])
 		return;
 	s_CoverCacheQQ = false;
+	s_CoverDirectActive = false;
 	// 换歌才清零重试计数；同一首歌的重试继续累计
 	if(str_comp(s_aCoverLastId, pSongId) != 0)
 	{
@@ -767,6 +786,7 @@ void CMusicIsland::StartCoverFetchQQ(const char *pAlbumMid)
 	if(!s_pLyricHttp || !pAlbumMid[0])
 		return;
 	s_CoverCacheQQ = true;
+	s_CoverDirectActive = false;
 	if(str_comp(s_aCoverLastId, pAlbumMid) == 0 && s_CoverTexValid)
 		return; // 同一张专辑已经取到了
 	str_copy(s_aCoverLastId, pAlbumMid, sizeof(s_aCoverLastId));
@@ -811,6 +831,88 @@ void CMusicIsland::StartCoverFetchQQ(const char *pAlbumMid)
 }
 
 // 每帧推进封面抓取：detail -> picUrl -> 下载JPG -> WIC解码 -> 纹理
+void CMusicIsland::StartCoverFetchDirect(const char *pUrl, const char *pSongName)
+{
+#if defined(CONF_FAMILY_WINDOWS)
+	if(!s_pLyricHttp || !pUrl[0])
+		return;
+	// 缓存 key 用地址的哈希：图床地址里带随机串，不能直接当文件名
+	unsigned int Hash = 2166136261u;
+	for(const char *p = pUrl; *p; p++)
+	{
+		Hash ^= (unsigned char)*p;
+		Hash *= 16777619u;
+	}
+	char aKey[32];
+	str_format(aKey, sizeof(aKey), "cdp%08x", Hash);
+	s_CoverCacheQQ = false;
+	s_CoverDirectActive = true;
+	if(str_comp(s_aCoverLastId, aKey) == 0 && s_CoverTexValid)
+		return; // 这张已经在显示了
+	str_copy(s_aCoverLastId, aKey, sizeof(s_aCoverLastId));
+	s_CoverTries = 0;
+	s_CoverRetryAt = 0;
+	if(s_pCoverReq)
+	{
+		s_pCoverReq->Abort();
+		s_pCoverReq = nullptr;
+	}
+	// 这里刻意不卸旧图：新图没下来之前让上一张继续挂着，避免换歌闪一下空白
+	str_copy(s_aCoverSong, pSongName[0] ? pSongName : s_aLastTitle, sizeof(s_aCoverSong));
+	if(CoverCacheLoad(Storage(), Graphics(), aKey, false))
+	{
+		s_CoverStage = 0;
+		s_CoverTries = 0;
+		AutoLog("COVER cache hit (cdp)");
+		return;
+	}
+	// 地址可能自带 ?param=... 之类参数，先砍掉再统一换成小图
+	char aPlain[512];
+	str_copy(aPlain, pUrl, sizeof(aPlain));
+	// 网易云给的是 CEF 自己的缓存协议：orpheus://cache/?<真实 https 地址>?<imageView 之类参数>，
+	// 前缀不是 http，直接拿去下载必然失败，先把它剥掉。
+	const char *pOrpheus = "orpheus://cache/?";
+	if(str_startswith(aPlain, pOrpheus))
+	{
+		char aInner[512];
+		str_copy(aInner, aPlain + str_length(pOrpheus), sizeof(aInner));
+		str_copy(aPlain, aInner, sizeof(aPlain));
+	}
+	if(!str_startswith(aPlain, "http://") && !str_startswith(aPlain, "https://"))
+	{
+		// 还是拿不到可下载的地址：不占用判重标记，稍后再从 CDP 重新读一次
+		s_aCoverLastId[0] = 0;
+		s_CoverDirectActive = false;
+		s_aCoverUrlLast[0] = 0;
+		s_CoverRetryAt = time_get() + (int64_t)(time_freq() * 5);
+		char aBad[96];
+		str_format(aBad, sizeof(aBad), "COVER cdp url 不可下载: %.40s", pUrl);
+		AutoLog(aBad);
+		return;
+	}
+	char *pQ = (char *)str_find(aPlain, "?");
+	if(pQ)
+		*pQ = 0;
+	char aUrl[600];
+	str_format(aUrl, sizeof(aUrl), "%s?param=100y100", aPlain);
+	{
+		char aDiag[200];
+		str_format(aDiag, sizeof(aDiag), "COVER start (cdp) %.120s", aPlain);
+		AutoLog(aDiag);
+	}
+	s_pCoverReq = HttpGet(aUrl);
+	s_pCoverReq->Timeout(CTimeout{10000, 0, 8192, 10});
+	s_pCoverReq->WriteToMemory();
+	s_pLyricHttp->Run(s_pCoverReq);
+	s_CoverStage = 2; // 直接下载阶段
+	s_CoverReqStart = time_get();
+#else
+	(void)pUrl;
+	(void)pSongName;
+#endif
+}
+
+// 每帧推进封面抓取：detail -> picUrl -> 下载JPG -> WIC解码 -> 纹理
 void CMusicIsland::UpdateCover()
 {
 #if defined(CONF_FAMILY_WINDOWS)
@@ -829,11 +931,22 @@ void CMusicIsland::UpdateCover()
 		}
 		return;
 	}
+	// Done() 对失败请求也返回 true（状态是 ERROR/ABORTED），这时候调用 Result()/ResultJson()
+	// 会踩 http.cpp 里的 dbg_assert(State()==DONE) 直接弹断言。必须先判状态。
+	if(s_pCoverReq->State() != EHttpState::DONE)
+	{
+		char aDiag[160];
+		str_format(aDiag, sizeof(aDiag), "COVER http state=%d stage=%d", (int)s_pCoverReq->State(), s_CoverStage);
+		AutoLog(aDiag);
+		CoverFailed();
+		return;
+	}
 	if(s_CoverStage == 1)
 	{
 		// 解析 detail 拿 album.picUrl
 		char aPicUrl[512];
 		aPicUrl[0] = 0;
+		char aDetailName[256] = "";
 		json_value *pJson = s_pCoverReq->ResultJson();
 		if(pJson)
 		{
@@ -841,6 +954,9 @@ void CMusicIsland::UpdateCover()
 			if(pSongs && json_array_length(pSongs) > 0)
 			{
 			const json_value *pSong0 = json_array_get(pSongs, 0);
+			const json_value *pName = json_object_get(pSong0, "name");
+			if(pName && pName->type == json_string)
+				str_copy(aDetailName, pName->u.string.ptr, sizeof(aDetailName));
 			const json_value *pAlbum = json_object_get(pSong0, "album");
 			const json_value *pPic = pAlbum ? json_object_get(pAlbum, "picUrl") : nullptr;
 			const char *pStr = pPic ? json_string_get(pPic) : nullptr;
@@ -854,9 +970,30 @@ void CMusicIsland::UpdateCover()
 			json_value_free(pJson);
 		}
 		{
-			char aDiag[200];
-			str_format(aDiag, sizeof(aDiag), "COVER detail json=%d pic=%s", pJson ? 1 : 0, aPicUrl[0] ? aPicUrl : "(empty)");
+			char aDiag[400];
+			str_format(aDiag, sizeof(aDiag), "COVER detail json=%d pic=%s name=%s title=%s", pJson ? 1 : 0, aPicUrl[0] ? aPicUrl : "(empty)", aDetailName[0] ? aDetailName : "(none)", s_aCoverSong);
 			AutoLog(aDiag);
+		}
+
+		// 拿到的封面如果不是当前这首（id 抓错/搜错），宁可不换图也别贴错专辑
+		if(aDetailName[0] && s_aCoverSong[0])
+		{
+			char aWant[256] = "", aGot[256] = "";
+			NormalizeLyricText(s_aCoverSong, aWant, sizeof(aWant));
+			NormalizeLyricText(aDetailName, aGot, sizeof(aGot));
+			// 只要两边的歌名互相都不包含，就当成抓错了 id（包含关系放宽到「(Live)」「Remix」这类后缀）
+			if(aWant[0] && aGot[0] && str_find(aGot, aWant) == nullptr && str_find(aWant, aGot) == nullptr)
+			{
+				char aDiag[400];
+				str_format(aDiag, sizeof(aDiag), "COVER id mismatch id=%s detail=%s title=%s", s_aCoverLastId, aDetailName, s_aCoverSong);
+				AutoLog(aDiag);
+				s_pCoverReq = nullptr;
+				s_aCoverLastId[0] = 0;
+				s_aCoverSongIdLast[0] = 0; // 允许重新抓，但 30 秒内不重试，别把接口打爆
+				s_CoverRetryAt = time_get() + (int64_t)(time_freq() * 30);
+				CoverFailed();
+				return;
+			}
 		}
 		s_pCoverReq = nullptr;
 		if(!aPicUrl[0])
@@ -926,6 +1063,25 @@ void CMusicIsland::CoverFailed()
 {
 	s_CoverStage = 0;
 	s_pCoverReq = nullptr;
+	if(s_CoverDirectActive)
+	{
+		// 直连封面失败（图床 403/断网）：那份 key 是地址哈希，不能拿去走网易云 detail。
+		// 先重试一次；连试两次还不行就放弃直连，交回原来的「歌名→搜索」链路兜底。
+		s_CoverDirectActive = false;
+		s_aCoverLastId[0] = 0;
+		s_CoverTries++;
+		if(s_CoverTries >= 2)
+		{
+			s_CoverTries = 0;
+			s_CoverRetryAt = 0;
+			str_copy(s_aLyricDiag, "COVER fallback search", sizeof(s_aLyricDiag));
+			return;
+		}
+		s_aCoverUrlLast[0] = 0;
+		s_CoverRetryAt = time_get() + (int64_t)(time_freq() * 2);
+		str_copy(s_aLyricDiag, "COVER-RETRY-DIRECT", sizeof(s_aLyricDiag));
+		return;
+	}
 	if(s_aCoverLastId[0] == 0)
 		return;
 	s_CoverTries++;
@@ -1099,8 +1255,8 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 
 							char aName[256] = "";
 							NormalizeLyricText(pName->u.string.ptr, aName, sizeof(aName));
-							if(aWantTitle[0] && str_comp(aName, aWantTitle) != 0)
-								continue; // 歌名必须一致（忽略大小写和标点）
+							if(aWantTitle[0] && aName[0] && str_find(aName, aWantTitle) == nullptr && str_find(aWantTitle, aName) == nullptr)
+								continue; // 歌名要能互相包含（去掉括号后缀、Live 之类的差别）
 
 							if(aWantArtist[0])
 							{
@@ -1122,8 +1278,8 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 							if(WantDur > 0 && Dt > 0)
 							{
 								const long long Diff = Dt > WantDur ? Dt - WantDur : WantDur - Dt;
-								// 差 4 秒以上基本就是别的版本，直接淘汰
-								if(Diff > 4000)
+								// 差 8 秒以上才算别的版本（现场版/翻唱时长差得比较多，别一刀切）
+								if(Diff > 8000)
 									continue;
 								Score = Diff;
 							}
@@ -1176,6 +1332,15 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 					{
 						ParseLrc(json_string_get(pLyric), &s_vLyricLines);
 						str_format(s_aLyricDiag, sizeof(s_aLyricDiag), "GOTLRC-%d", (int)s_vLyricLines.size());
+
+						// 歌词既然按 song id 取到了，封面就顺手用同一个 id 抓：
+						// 有些歌 CDP 那一侧根本拿不到 id，只剩这条链可用。
+						if(!s_CoverCacheQQ && s_aLyricId[0] && str_comp(s_aCoverLastId, s_aLyricId) != 0)
+						{
+							str_copy(s_aCoverPendingId, s_aLyricId, sizeof(s_aCoverPendingId));
+							str_copy(s_aCoverPendingName, s_aLyricTitle, sizeof(s_aCoverPendingName));
+							s_CoverRetryAt = 0;
+						}
 
 						// 写进缓存：同名覆盖，最多留 5 首
 						SLyricCacheEntry Entry;
@@ -1410,6 +1575,12 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 						s_LyricStage = 0;
 						if(s_aQQAlbumMid[0])
 							StartCoverFetchQQ(s_aQQAlbumMid);
+						else if(s_aLyricId[0] && str_comp(s_aCoverLastId, s_aLyricId) != 0)
+						{
+							str_copy(s_aCoverPendingId, s_aLyricId, sizeof(s_aCoverPendingId));
+							str_copy(s_aCoverPendingName, s_aLyricTitle, sizeof(s_aCoverPendingName));
+							s_CoverRetryAt = 0;
+						}
 					}
 					else
 					{
@@ -1978,6 +2149,31 @@ static void LyricDrawSoft(ITextRender *pText, const std::vector<std::string> &vC
 	}
 }
 
+// 每帧都要量的那几段文字（时间、帧率、人数、延迟）以前是一帧量好几遍，
+// TextWidth 要逐个字形查表，叠起来就是白白吃掉的 CPU。这里按「字号+内容」缓存，
+// 内容不变就不再重算。表很小，命中率接近 100%（除了 fps 和秒数每秒变一次）。
+static float MeasureTextCached(ITextRender *pText, float Size, const char *pStr)
+{
+	static const int NUM = 8;
+	static char aKeys[NUM][64];
+	static float aWidths[NUM];
+	static int s_Next = 0;
+	if(!pText || !pStr || !pStr[0])
+		return 0.0f;
+	char aKey[64];
+	str_format(aKey, sizeof(aKey), "%g|%s", Size, pStr);
+	for(int i = 0; i < NUM; i++)
+	{
+		if(aKeys[i][0] && str_comp(aKeys[i], aKey) == 0)
+			return aWidths[i];
+	}
+	const float W = pText->TextWidth(Size, pStr, -1, -1.0f);
+	str_copy(aKeys[s_Next], aKey, sizeof(aKeys[0]));
+	aWidths[s_Next] = W;
+	s_Next = (s_Next + 1) % NUM;
+	return W;
+}
+
 void CMusicIsland::Render(float Width, float Height)
 {
 	s_pLyricHttp = Http();
@@ -1992,6 +2188,28 @@ void CMusicIsland::Render(float Width, float Height)
 		s_aCoverPendingId[0] = 0;
 	}
 	UpdateCover();
+
+	// 兜底看门狗：换歌之后 8 秒还没换上封面，只要有可用的 song id 就再抓一次。
+	// 不管前面哪条触发路断了（CDP 没 id、搜索没命中、pending 被吞），这里都能把图补上。
+	{
+		static int64_t s_NextCoverWatchdog = 0;
+		if(s_CoverStage == 0 && !s_pCoverReq && time_get() >= s_NextCoverWatchdog)
+		{
+			s_NextCoverWatchdog = time_get() + (int64_t)(time_freq() * 8);
+			const bool SongChanged = s_aCoverSong[0] && str_comp(s_aCoverSong, s_aLastTitle) != 0;
+			if(!s_CoverTexValid || SongChanged)
+			{
+				const char *pFallbackId = s_aLyricId[0] ? s_aLyricId : s_aCoverSongIdLast;
+				if(pFallbackId[0] && s_aLastTitle[0])
+				{
+					char aDiag[300];
+					str_format(aDiag, sizeof(aDiag), "COVER watchdog id=%s title=%s tex=%d", pFallbackId, s_aLastTitle, s_CoverTexValid ? 1 : 0);
+					AutoLog(aDiag);
+					StartCoverFetch(pFallbackId, s_aLastTitle);
+				}
+			}
+		}
+	}
 	if(!g_Config.m_ClDynamicIsland)
 		return;
 
@@ -2133,6 +2351,13 @@ void CMusicIsland::Render(float Width, float Height)
 		if(pTitle && pTitle[0] && str_comp(pTitle, s_aLastTitle) != 0)
 		{
 			str_copy(s_aLastTitle, pTitle, sizeof(s_aLastTitle));
+			{
+				// 换歌时把三个来源都记一行：CDP 的 id、CDP 的图地址、歌词搜索的状态。
+				// 哪一边空了，一眼就能看出封面是从哪条路断的。
+				char aDiag[512];
+				str_format(aDiag, sizeof(aDiag), "SONG title=%s artist=%s lyr=%s sid=%s url=%d", pTitle, pSmtc->m_aArtist, s_aLyricDiag, Cdp.m_aSongId[0] ? Cdp.m_aSongId : "(none)", Cdp.m_aCoverUrl[0] ? 1 : 0);
+				AutoLog(aDiag);
+			}
 			s_OcrSeenIdx = -1;
 			s_OcrSeenSince = 0;
 			s_OcrPendIdx = -1;
@@ -2155,6 +2380,32 @@ void CMusicIsland::Render(float Width, float Height)
 			s_SongDurationMs = Cdp.m_DurMs;
 		s_bPlaying = Cdp.m_Playing;
 		s_IsPlaying = Cdp.m_Playing;
+
+		// 封面优先用 CDP 读到的歌曲 id 走 song/detail：id 精确，不靠歌名搜索碰运气，
+		// 也不碰那个 CEF 缓存键（orpheus://cache/?...，CDN 上根本不存在这个对象）。
+		// 换歌那一两帧里 DOM 还挂着上一首的链接，所以一个 id 要连续三次读到才认，
+		// 否则就会「A 的图刚换上又被弹回上一首」，表现成隔一首才对一次。
+		if(Cdp.m_aSongId[0])
+		{
+			if(str_comp(s_aCoverSongIdSeen, Cdp.m_aSongId) != 0)
+			{
+				str_copy(s_aCoverSongIdSeen, Cdp.m_aSongId, sizeof(s_aCoverSongIdSeen));
+				s_CoverSongIdSeenCount = 1;
+			}
+			else if(s_CoverSongIdSeenCount < 8)
+				s_CoverSongIdSeenCount++;
+
+			if(s_CoverSongIdSeenCount >= 3 && str_comp(s_aCoverSongIdLast, Cdp.m_aSongId) != 0 && time_get() >= s_CoverRetryAt)
+			{
+				str_copy(s_aCoverSongIdLast, Cdp.m_aSongId, sizeof(s_aCoverSongIdLast));
+				StartCoverFetch(Cdp.m_aSongId, s_aLastTitle);
+			}
+		}
+		else if(Cdp.m_aCoverUrl[0] && str_comp(s_aCoverUrlLast, Cdp.m_aCoverUrl) != 0 && time_get() >= s_CoverRetryAt)
+		{
+			str_copy(s_aCoverUrlLast, Cdp.m_aCoverUrl, sizeof(s_aCoverUrlLast));
+			StartCoverFetchDirect(Cdp.m_aCoverUrl, s_aLastTitle);
+		}
 
 		// 用「网易云自己高亮的那一句」当锚点：它和音频严格对齐，
 		// 每换一句就量一下「这句应该开始的时刻」和「我们读到位置的差」，滑动平均后补回去。
@@ -2616,15 +2867,30 @@ void CMusicIsland::Render(float Width, float Height)
 	const float Pad = 8.0f;
 	const float Gap = 8.0f;
 
-	// 换歌后先作废旧封面：宁可空着占位，也别挂着上一首的图不放
+	// 换歌后旧封面先保留一会儿：新图没下来之前别闪成空白。
+	// 但只在「确实有抓取在跑」时才多等；没有抓取就 3 秒内撤掉旧图，
+	// 否则一旦新歌一直抓不到，岛上就会永远挂着上一首的封面。
 	if((s_CoverTexValid || s_CoverCircleValid) && str_comp(s_aCoverSong, s_aLastTitle) != 0)
 	{
-		if(s_CoverTexValid)
-			Graphics()->UnloadTexture(&s_CoverTex);
-		if(s_CoverCircleValid)
-			Graphics()->UnloadTexture(&s_CoverCircleTex);
-		s_CoverTexValid = false;
-		s_CoverCircleValid = false;
+		const double KeepSec = s_CoverStage != 0 ? 12.0 : 3.0;
+		if(s_CoverStaleAt <= 0.0)
+		{
+			s_CoverStaleAt = IslandNowSec();
+		}
+		else if(IslandNowSec() - s_CoverStaleAt > KeepSec)
+		{
+			if(s_CoverTexValid)
+				Graphics()->UnloadTexture(&s_CoverTex);
+			if(s_CoverCircleValid)
+				Graphics()->UnloadTexture(&s_CoverCircleTex);
+			s_CoverTexValid = false;
+			s_CoverCircleValid = false;
+			s_CoverStaleAt = 0.0;
+		}
+	}
+	else
+	{
+		s_CoverStaleAt = 0.0;
 	}
 
 	// 圆形封面：折叠态小转盘和展开态大封面共用同一个角度，播放才转，暂停定格
@@ -2636,10 +2902,11 @@ void CMusicIsland::Render(float Width, float Height)
 	}
 
 	// 折叠行用的两段文字：歌曲时间（总时长未知就留空）
+	const int64_t SongDurMs = EffectiveSongDurationMs();
 	const int SongNowSec = (int)(PosMs / 1000);
-	const int SongDurSec = (int)(s_SongDurationMs / 1000);
+	const int SongDurSec = (int)(SongDurMs / 1000);
 	char aSongTime[64] = "";
-	if(s_SongDurationMs > 0)
+	if(SongDurMs > 0)
 		str_format(aSongTime, sizeof(aSongTime), "%02d:%02d / %02d:%02d", SongNowSec / 60, SongNowSec % 60, SongDurSec / 60, SongDurSec % 60);
 
 	const float FontSize = 6.0f;
@@ -2660,11 +2927,11 @@ void CMusicIsland::Render(float Width, float Height)
 	float TotalText = 0.0f;
 	for(int i = 0; i < NumParts; i++)
 	{
-		aWidths[i] = apParts[i][0] ? TextRender()->TextWidth(FontSize, apParts[i], -1, -1.0f) : 0.0f;
+		aWidths[i] = apParts[i][0] ? MeasureTextCached(TextRender(), FontSize, apParts[i]) : 0.0f;
 		// 帧率会在 3/4 位之间跳（999 ↔ 1000），按最宽的「0000fps」占位，
 		// 不然整条信息条会一帧短一帧长，看着一直在抖
 		if(i == 2 && aWidths[i] > 0.0f)
-			aWidths[i] = std::max(aWidths[i], TextRender()->TextWidth(FontSize, "0000fps", -1, -1.0f));
+			aWidths[i] = std::max(aWidths[i], MeasureTextCached(TextRender(), FontSize, "0000fps"));
 		TotalText += aWidths[i];
 	}
 	int VisParts = 0;
@@ -2687,25 +2954,41 @@ void CMusicIsland::Render(float Width, float Height)
 	const float Top = 4.0f * E;
 
 	// 灵动岛同款样式：纯黑半透明圆角，折叠/展开一致
-	const float Alpha = 0.50f + 0.24f * E;
+	// 注意：呼吸灯的每层是「实心圆角矩形」，整片盖在岛区域上（不是只在岛外），
+	// 所以岛底的不透明度必须够高，否则光晕的明暗会透进岛里、看着像岛自己在呼吸。
+	// 0.80/0.96 下透光只有 4%~20%，仍保留玻璃感但明暗透不出来。
+	// 折叠态更透（能看见底下的地图），展开态保持接近实心的黑卡片
+	const float Alpha = 0.64f + 0.32f * E;
 	// 玻璃感：先用 1px 宽的极淡白描边垫底，再在里面盖主体，
 	// 边缘就成了一圈很淡的「内描边」，复杂地图上也不会糊边。
 	// 呼吸灯：岛外围一圈随节奏明暗的光晕（2.6 秒一次呼吸）
 	// 用很多层很薄、很淡的胶囊叠出连续的渐变，而不是几层明显的环
 	// 开关和颜色都在「其他 → 灵动岛」里改（cl_island_glow / cl_island_glow_color）
-	if(g_Config.m_ClIslandGlow)
+	if(g_Config.m_ClIslandGlow && bHasSongNow)
 	{
 		const ColorRGBA GlowBase = color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClIslandGlowColor, false));
 		const float BreathTime = (float)((double)time_get() / (double)time_freq());
-		const float Breath = 0.5f + 0.5f * sinf(BreathTime * (2.0f * 3.14159265f / 2.6f) + 1.2f);
-		const int GlowSteps = 40;
+		const float BreathSpeed = 2.0f * 3.14159265f / 2.6f;
+		// 层数固定 20，厚薄由「呼吸灯强度」滑条控制（0 最暗，100 最亮最宽）。
+		// 层数不跟着滑条变，否则滑到最大时又变成每帧几十个半透明面片的填充率黑洞。
+		const int GlowSteps = 20;
+		const float Strength = (float)g_Config.m_ClIslandGlowStrength / 100.0f;
+		const float LayerScale = Strength * 2.0f;
+		const float SpreadScale = 0.55f + 1.15f * Strength;
 		for(int i = GlowSteps - 1; i >= 0; i--)
 		{
-			const float T = (float)i / (float)(GlowSteps - 1); // 0 最外，1 贴着岛
-			const float Spread = 0.3f + i * 0.42f;
-			const float LayerA = (0.010f + 0.020f * Breath) * (1.0f - T) * (1.0f - T);
+			const float T = (float)i / (float)(GlowSteps - 1); // 0 贴着岛，1 最外层
+			// 光晕从岛外 2.5px 才开始，不压在岛轮廓上：
+			// 贴着轮廓画的话，明暗变化会读成「岛本身在呼吸」，而且那几层正好最亮。
+			const float Spread = (2.5f + i * 0.62f) * SpreadScale;
+			// 相位按层错开一点（共约 0.17 个周期），让 20 层不是整齐地一起变：
+			// 每帧都有几层在变化，把 8-bit alpha 的台阶摊平，呼吸才顺。
+			const float BreathI = 0.5f + 0.5f * sinf(BreathTime * BreathSpeed + 1.2f + (float)i * 0.028f);
+			// 幅度做大：单层 alpha 落在 0.02~0.08 区间（约 5~20/255），
+			// 整个呼吸周期跨十几级灰度，而不是原来那种三四级、十几帧才跳一下。
+			const float LayerA = (0.020f + 0.055f * BreathI) * (1.0f - T) * (1.0f - T) * LayerScale;
 			// 用普通过圆角矩形画：DrawCapsuleAA 每次新尺寸都要 CPU 生成一张贴图，
-			// 40 层 40 个尺寸会把缓存打穿、每帧重建 40 张纹理，帧率直接掉到 60
+			// 20 层 20 个尺寸会把缓存打穿、每帧重建 20 张纹理，帧率直接掉到 60
 			Graphics()->DrawRect(Left - Spread, Top - Spread, IslandW + Spread * 2.0f, IslandH + Spread * 2.0f, ColorRGBA(GlowBase.r, GlowBase.g, GlowBase.b, LayerA), IGraphics::CORNER_ALL, (IslandH + Spread * 2.0f) / 2.0f);
 		}
 	}
@@ -2760,7 +3043,7 @@ void CMusicIsland::Render(float Width, float Height)
 			// 右侧可用区：封面占左边，文字/进度条都从这里开始，保证圆形在进度条的左边
 			const float RightX = Left + IslandW - Pad;
 			const float TextX = Left + Pad + CoverD + 8.0f;
-			const float TimeW = TextRender()->TextWidth(TimeSize, aSongTime, -1, -1.0f);
+			const float TimeW = MeasureTextCached(TextRender(), TimeSize, aSongTime);
 
 			// 左边圆形封面：贴左、竖直居中（不再缩到左下角），播放时慢慢转，暂停定格
 			const float CoverCx = Left + Pad + CoverD / 2.0f;
@@ -2826,13 +3109,13 @@ void CMusicIsland::Render(float Width, float Height)
 			const float MiniBarW = (RightX - TextX) * 0.97f;
 			TextRender()->Text(TextX + MiniBarW - TimeW, RowTop + 0.5f, TimeSize, aSongTime, -1.0f);
 
-			if(s_SongDurationMs > 0)
+			if(SongDurMs > 0)
 			{
 				// 进度条只在右侧区域里走（封面左边），不再横穿到胶囊边缘外
 				const float BarY = RowTop + 9.0f;
 				const float BarX = TextX;
 				const float BarW = MiniBarW;
-				const float Progress = std::clamp((float)PosMs / (float)s_SongDurationMs, 0.0f, 1.0f);
+				const float Progress = std::clamp((float)PosMs / (float)SongDurMs, 0.0f, 1.0f);
 				Graphics()->DrawRect(BarX, BarY, BarW, 2.0f, ColorRGBA(0.30f, 0.30f, 0.32f, 0.8f * A), IGraphics::CORNER_ALL, 1.0f);
 				if(Progress > 0.0f)
 					Graphics()->DrawRect(BarX, BarY, BarW * Progress, 2.0f, ColorRGBA(0.92f, 0.22f, 0.26f, A), IGraphics::CORNER_ALL, 1.0f);
@@ -3136,11 +3419,11 @@ void CMusicIsland::Render(float Width, float Height)
 #endif
 
 		// 进度条：卡片底部一条细线，灰色底 + 红色已播放。只作显示，不能拖动。
-		if(s_SongDurationMs > 0)
+		if(SongDurMs > 0)
 		{
 			// 底部单独留一行放「进度条 + 时间」，别再和按钮挤在一起
 			const int NowSec = (int)(PosMs / 1000);
-			const int DurSec = (int)(s_SongDurationMs / 1000);
+			const int DurSec = (int)(SongDurMs / 1000);
 			char aTimeText[64];
 			str_format(aTimeText, sizeof(aTimeText), "%02d:%02d / %02d:%02d", NowSec / 60, NowSec % 60, DurSec / 60, DurSec % 60);
 			const float TimeSize = 5.0f;
@@ -3150,7 +3433,7 @@ void CMusicIsland::Render(float Width, float Height)
 			const float BarY = Top + IslandH - 8.5f;
 			const float BarW = std::max(20.0f, RightEdge - TimeW - 6.0f - BarX);
 
-			const float Progress = std::clamp((float)PosMs / (float)s_SongDurationMs, 0.0f, 1.0f);
+			const float Progress = std::clamp((float)PosMs / (float)SongDurMs, 0.0f, 1.0f);
 			Graphics()->DrawRect(BarX, BarY, BarW, 2.0f, ColorRGBA(0.30f, 0.30f, 0.32f, 0.8f * ContentA), IGraphics::CORNER_ALL, 1.0f);
 			if(Progress > 0.0f)
 				Graphics()->DrawRect(BarX, BarY, BarW * Progress, 2.0f, ColorRGBA(0.92f, 0.22f, 0.26f, ContentA), IGraphics::CORNER_ALL, 1.0f);
@@ -3595,6 +3878,10 @@ static void AutoApplyInfo(CGameClient *pClient)
 /** 自动化调试用日志：写到 %APPDATA%\DDNet\auto_debug.log（只追加）。 */
 static void AutoLog(const char *pText)
 {
+	// 每砸中一锤、每死一次都写一行文件，热服里一秒几十次 fopen/fwrite/fclose，
+	// 这个开销会直接体现在帧时间上，所以默认关掉，用 cl_music_debug 1 才写。
+	if(!g_Config.m_ClMusicDebug)
+		return;
 	const char *pAppData = getenv("APPDATA");
 	if(!pAppData || !pText)
 		return;
@@ -3633,15 +3920,13 @@ void MusicIslandOnHammerHit(CGameClient *pClient, float X, float Y)
 		// 服务端给的命中点基本落在受害者身上（按受害者坐标外推 8 单位），
 		// 只在命中点附近 26 单位内找受害者，避免把旁边的路人当成目标。
 		const int Victim = AutoNearestPlayer(pClient, X, Y, 26.0f, false);
-		str_format(aDbg, sizeof(aDbg), "my swing victim=%d skinCopy=%d nameCopy=%d", Victim, g_Config.m_ClAutoSkinCopy, g_Config.m_ClAutoNameCopy);
+		str_format(aDbg, sizeof(aDbg), "my swing victim=%d skinCopy=%d", Victim, g_Config.m_ClAutoSkinCopy);
 		AutoLog(aDbg);
 		if(Victim < 0)
 			return;
 		g_AutoLastSwingMs = -1.0e9; // 一锤只复制一次
 		if(g_Config.m_ClAutoSkinCopy)
 			AutoCopySkin(pClient, Victim);
-		if(g_Config.m_ClAutoNameCopy)
-			AutoCopyName(pClient, Victim);
 		AutoApplyInfo(pClient);
 		return;
 	}
@@ -3775,7 +4060,6 @@ void CMusicIsland::UpdateAutoFeatures()
 			};
 			static SKeyBind s_aBinds[] = {
 				{&g_Config.m_ClAutoKeySkin, &g_Config.m_ClAutoSkinCopy, "copy-skin", "锤击复制皮肤"},
-				{&g_Config.m_ClAutoKeyName, &g_Config.m_ClAutoNameCopy, "copy-name", "锤击复制名字"},
 				{&g_Config.m_ClAutoKeyHooked, &g_Config.m_ClAutoEmoteHooked, "emote-hooked", "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, &g_Config.m_ClAutoEmoteHammered, "emote-hammered", "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, &g_Config.m_ClAutoEmoteWater, "emote-water", "掉水里发表情"},
