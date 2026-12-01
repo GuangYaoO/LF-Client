@@ -149,7 +149,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	static bool s_KeyPickerOpen = false; // 「＋ 添加按键」选择器
 	static int s_KeyPickerScroll = 0;
 	static bool s_AddCmdOpen = false; // 「＋ 添加指令」小窗口
-	static bool s_aWaitingKey[9];
+	static bool s_aWaitingKey[7];
 	static CButtonContainer s_aTabButtons[7];
 	const char *apTabNames[] = {"外观", "跟随", "社交", "显示", "按键", "灵动岛", "更新"};
 	const ColorRGBA aTabColors[] = {
@@ -1617,9 +1617,9 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			});
 
 
-		static CButtonContainer s_aKeyButtons[9];
-		static CButtonContainer s_aClearButtons[9];
-		const float KeysHeight = (5.0f + 22.0f) * 9.0f + 3.0f + 16.0f * 2.0f;
+		static CButtonContainer s_aKeyButtons[7];
+		static CButtonContainer s_aClearButtons[7];
+		const float KeysHeight = (5.0f + 22.0f) * 7.0f + 3.0f + 16.0f * 2.0f;
 		DrawCard("快捷键", KeysHeight, [&](CUIRect Content) {
 			CUIRect Row;
 			struct SKeyRow
@@ -1629,7 +1629,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			};
 			SKeyRow aRows[] = {
 				{&g_Config.m_ClAutoKeySkin, "锤击复制皮肤"},
-				{&g_Config.m_ClAutoKeyName, "锤击复制名字"},
 				{&g_Config.m_ClAutoKeyHooked, "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, "掉水里发表情"},
@@ -1639,8 +1638,8 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			};
 			char aHammerRowName[64];
 			str_format(aHammerRowName, sizeof(aHammerRowName), "自动切锤开关（当前%s）", g_Config.m_ClAutoSwitchHammer ? "开" : "关");
-			aRows[8].m_pName = aHammerRowName;
-			for(int i = 0; i < 9; i++)
+			aRows[6].m_pName = aHammerRowName;
+			for(int i = 0; i < 7; i++)
 			{
 				Content.HSplitTop(5.0f, nullptr, &Content);
 				Content.HSplitTop(22.0f, &Row, &Content);

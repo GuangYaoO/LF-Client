@@ -2,6 +2,6 @@
   "version": "20.5",
   "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.5/LF-Client_20.5.zip",
   "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.5/LF-Client_20.5.zip",
-  "sha256": "7B8A1E07E49B709D1C62C7E01323E198476046C4A9D7A3A614FCC87EE69C2D74",
+  "sha256": "46BE6D4F73AA59AF34D4A2085A3552E5B98FACB48C19E0A552F74324CAA5069F",
   "notes": "20.5：发布版移除仅本机自用功能（避让/站头/复制名字/Shift 连发），并含换歌封面修复、卡顿优化、呼吸灯强度滑条、更新页"
 }
