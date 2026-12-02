@@ -1,7 +1,7 @@
 {
-  "version": "20.6",
-  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6/LF-Client_20.6.zip",
-  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6/LF-Client_20.6.zip",
-  "sha256": "DD3F578F4A322F9C03F4724C71ACB44E1F8AC1CC03AA4D7ABEAC221D17693D0D",
-  "notes": "20.6：版本号三段比较（支持 20.6.01 这种小版本）、F1 控制台显示游戏内光标、更新脚本只等自己进程并加超时兜底、下载完改为按「重启更新」按钮（退出再进仍保留）"
+  "version": "20.6.1",
+  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6.1/LF-Client_20.6.1.zip",
+  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6.1/LF-Client_20.6.1.zip",
+  "sha256": "2BB1FBE22DE38C488F1A4B0150D0140BF3F614DBFCFF9120CB01F072BC2A2C82",
+  "notes": "20.6.1：恢复「长按 Shift 连发表情」，按住左键 Shift 连续发送轮盘悬停的表情；灵动岛标题自适应与省略号截断改二分查找，呼吸灯 20 层降至 14 层，展开态文本宽度缓存扩到 16 条"
 }
