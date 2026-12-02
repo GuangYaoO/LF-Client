@@ -168,3 +168,10 @@ build/
 build-*/
 ddnet-libs/
 *.zip
+
+# ---- LF 客户端补充：本地编辑留下的备份文件不进版本库 ----
+*.bak_b
+*.lapbak
+*.rev3bak
+*.bak
+*.orig

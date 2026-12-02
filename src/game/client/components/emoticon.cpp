@@ -27,7 +27,7 @@ void CEmoticon::ConKeyEmoticon(IConsole::IResult *pResult, void *pUserData)
 
 	if(pSelf->m_Suppressed)
 	{
-		// 自动化「长按 Shift 连发」把轮盘收起来后，不让它再被打开
+		// 自动表情发送后会把轮盘收起来，收起来期间不让它再被打开
 		pSelf->m_Active = false;
 		return;
 	}

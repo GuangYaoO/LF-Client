@@ -330,7 +330,7 @@ void CUpdater::ParseUpdate()
 
 		// 注意：这里【故意不设置】m_ClientUpdate / m_ServerUpdate。
 		//
-		// 这个客户端是自制版（站头、顶人、动作镜像、复读聊天等一堆改动），
+		// 这个客户端是自制版（界面、HUD、按键等一堆本地改动），
 		// 一旦走官方更新流程，CommitUpdate() 会调用 ReplaceClient() 把正在运行的
 		// DDNet.exe 换成官方原版，所有自定义功能会全部消失。
 		// 所以只更新 data/ 下的资源文件（地图、语言、贴图），程序本体永远不动。
