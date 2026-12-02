@@ -927,7 +927,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 	// ---- 卡片：自动化 · 长按与聊天 ----
 	{
-		const float ChatHeight = (5.0f + 20.0f) * 5.0f;
+		const float ChatHeight = (5.0f + 20.0f) * 9.0f;
 		static char s_aKeywordBuf[64];
 		static char s_aReplyBuf[128];
 		static char s_aGreetBuf[128];
@@ -945,6 +945,23 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 		DrawCard("聊天", ChatHeight, [&](CUIRect Content) {
 			CUIRect Row;
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			if(DoButton_CheckBox(&g_Config.m_ClAutoEmoteShift, "长按 LeftShift 一直发表情", g_Config.m_ClAutoEmoteShift, &Row))
+				g_Config.m_ClAutoEmoteShift ^= 1;
+
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			Ui()->DoLabel(&Row, "表情来源：按住 Shift 打开轮盘，悬停在哪个就连续发哪个", 14.0f, TEXTALIGN_ML);
+
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			Ui()->DoScrollbarOption(&g_Config.m_ClAutoEmoteShiftInterval, &g_Config.m_ClAutoEmoteShiftInterval, &Row, "间隔", 30, 2000, &CUi::ms_LinearScrollbarScale, 0u, " ms");
+
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			Ui()->DoScrollbarOption(&g_Config.m_ClAutoEmoteShiftDelay, &g_Config.m_ClAutoEmoteShiftDelay, &Row, "开头发送延迟", 0, 3000, &CUi::ms_LinearScrollbarScale, 0u, " ms");
+
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
 			if(DoButton_CheckBox(&g_Config.m_ClAutoChatEnable, "聊天关键词自动回复", g_Config.m_ClAutoChatEnable, &Row))
@@ -1618,9 +1635,9 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			});
 
 
-		static CButtonContainer s_aKeyButtons[7];
-		static CButtonContainer s_aClearButtons[7];
-		const float KeysHeight = (5.0f + 22.0f) * 7.0f + 3.0f + 16.0f * 2.0f;
+		static CButtonContainer s_aKeyButtons[8];
+		static CButtonContainer s_aClearButtons[8];
+		const float KeysHeight = (5.0f + 22.0f) * 8.0f + 3.0f + 16.0f * 2.0f;
 		DrawCard("快捷键", KeysHeight, [&](CUIRect Content) {
 			CUIRect Row;
 			struct SKeyRow
@@ -1633,14 +1650,15 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				{&g_Config.m_ClAutoKeyHooked, "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, "掉水里发表情"},
+				{&g_Config.m_ClAutoKeyShift, "长按 Shift 连发"},
 				{&g_Config.m_ClAutoKeyChat, "聊天关键词回复"},
 				{&g_Config.m_ClAutoKeyGreet, "好友进服问好"},
 				{&g_Config.m_ClAutoKeyAutoHammer, "自动切锤开关"},
 			};
 			char aHammerRowName[64];
 			str_format(aHammerRowName, sizeof(aHammerRowName), "自动切锤开关（当前%s）", g_Config.m_ClAutoSwitchHammer ? "开" : "关");
-			aRows[6].m_pName = aHammerRowName;
-			for(int i = 0; i < 7; i++)
+			aRows[7].m_pName = aHammerRowName;
+			for(int i = 0; i < 8; i++)
 			{
 				Content.HSplitTop(5.0f, nullptr, &Content);
 				Content.HSplitTop(22.0f, &Row, &Content);

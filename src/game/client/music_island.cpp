@@ -2154,7 +2154,7 @@ static void LyricDrawSoft(ITextRender *pText, const std::vector<std::string> &vC
 // 内容不变就不再重算。表很小，命中率接近 100%（除了 fps 和秒数每秒变一次）。
 static float MeasureTextCached(ITextRender *pText, float Size, const char *pStr)
 {
-	static const int NUM = 8;
+	static const int NUM = 16;
 	static char aKeys[NUM][64];
 	static float aWidths[NUM];
 	static int s_Next = 0;
@@ -2969,9 +2969,10 @@ void CMusicIsland::Render(float Width, float Height)
 		const ColorRGBA GlowBase = color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClIslandGlowColor, false));
 		const float BreathTime = (float)((double)time_get() / (double)time_freq());
 		const float BreathSpeed = 2.0f * 3.14159265f / 2.6f;
-		// 层数固定 20，厚薄由「呼吸灯强度」滑条控制（0 最暗，100 最亮最宽）。
+		// 层数固定 14，厚薄由「呼吸灯强度」滑条控制（0 最暗，100 最亮最宽）。
 		// 层数不跟着滑条变，否则滑到最大时又变成每帧几十个半透明面片的填充率黑洞。
-		const int GlowSteps = 20;
+		// 20 层降到 14 层：叠出来的渐变在视觉上看不出差别，填充率降三成。
+		const int GlowSteps = 14;
 		const float Strength = (float)g_Config.m_ClIslandGlowStrength / 100.0f;
 		const float LayerScale = Strength * 2.0f;
 		const float SpreadScale = 0.55f + 1.15f * Strength;
@@ -3224,17 +3225,48 @@ void CMusicIsland::Render(float Width, float Height)
 				aTitleBuf[TLen - SLen] = 0;
 		}
 		// 按可用宽度缩字号，缩到底还放不下就逐字裁 + 省略号
+		// 两条路径都走二分：TextWidth 是逐字形查表，原来的「每次减 0.5 / 每次少一个字节」
+		// 最坏要调用几百次，而展开态每帧都会跑一遍。二分把它压到十几次，
+		// 结果保持一致（字号仍落在 0.5 的倍数上，截断点仍是满足宽度的最长前缀）。
 		auto FitText = [&](char *pBuf, int BufSize, float &Size, float Room, float MinSize) {
-			while(Size > MinSize && TextRender()->TextWidth(Size, pBuf, -1, -1.0f) > Room)
-				Size -= 0.5f;
+			if(TextRender()->TextWidth(Size, pBuf, -1, -1.0f) > Room)
+			{
+				float Lo = MinSize, Hi = Size;
+				if(TextRender()->TextWidth(MinSize, pBuf, -1, -1.0f) <= Room)
+				{
+					for(int Iter = 0; Iter < 10; Iter++)
+					{
+						const float Mid = (Lo + Hi) * 0.5f;
+						if(TextRender()->TextWidth(Mid, pBuf, -1, -1.0f) > Room)
+							Hi = Mid;
+						else
+							Lo = Mid;
+					}
+					Size = std::max(MinSize, floorf(Lo * 2.0f) * 0.5f);
+				}
+				else
+				{
+					Size = MinSize;
+				}
+			}
 			if(TextRender()->TextWidth(Size, pBuf, -1, -1.0f) > Room)
 			{
 				const float EllW = TextRender()->TextWidth(Size, "…", -1, -1.0f);
-				int Cut = str_length(pBuf);
-				while(Cut > 1 && TextRender()->TextWidth(Size, pBuf, Cut, -1.0f) > Room - EllW)
-					Cut--;
+				const float Target = Room - EllW;
+				int Lo = 1, Hi = str_length(pBuf);
+				if(TextRender()->TextWidth(Size, pBuf, 1, -1.0f) <= Target)
+				{
+					while(Lo < Hi)
+					{
+						const int Mid = (Lo + Hi + 1) / 2;
+						if(TextRender()->TextWidth(Size, pBuf, Mid, -1.0f) <= Target)
+							Lo = Mid;
+						else
+							Hi = Mid - 1;
+					}
+				}
 				char aTrim[300];
-				str_utf8_truncate(aTrim, sizeof(aTrim), pBuf, std::max(Cut, 1));
+				str_utf8_truncate(aTrim, sizeof(aTrim), pBuf, std::max(Lo, 1));
 				str_format(pBuf, BufSize, "%s…", aTrim);
 			}
 		};
@@ -4066,6 +4098,7 @@ void CMusicIsland::UpdateAutoFeatures()
 				{&g_Config.m_ClAutoKeyHooked, &g_Config.m_ClAutoEmoteHooked, "emote-hooked", "被勾住发表情"},
 				{&g_Config.m_ClAutoKeyHammered, &g_Config.m_ClAutoEmoteHammered, "emote-hammered", "被锤击发表情"},
 				{&g_Config.m_ClAutoKeyWater, &g_Config.m_ClAutoEmoteWater, "emote-water", "掉水里发表情"},
+				{&g_Config.m_ClAutoKeyShift, &g_Config.m_ClAutoEmoteShift, "emote-shift", "长按 Shift 连发"},
 				{&g_Config.m_ClAutoKeyChat, &g_Config.m_ClAutoChatEnable, "chat-reply", "聊天关键词回复"},
 				{&g_Config.m_ClAutoKeyGreet, &g_Config.m_ClAutoGreetFriend, "greet", "好友进服问好"},
 				{&g_Config.m_ClAutoKeyAutoHammer, &g_Config.m_ClAutoSwitchHammer, "auto-hammer", "自动切锤"},
@@ -4143,6 +4176,52 @@ void CMusicIsland::UpdateAutoFeatures()
 		AutoSendEmote(GameClient(), g_Config.m_ClAutoEmoteWater, g_Config.m_ClAutoEmoteWaterId);
 	}
 	s_WasFrozen = Frozen;
+
+	// 长按 LeftShift 一直发，松开停（按住期间压制轮盘，免得反复弹出）
+	static double s_LastShiftMs = 0.0;
+	static double s_WheelShownMs = 0.0;
+	static bool s_WheelClosedThisPress = false;
+	const bool bShiftHeld = g_Config.m_ClAutoEmoteShift && Input()->KeyIsPressed(KEY_LSHIFT) && !GameClient()->m_Chat.IsActive();
+	if(bShiftHeld)
+	{
+		const double Now = AutoNowMs();
+		const int StartDelay = std::clamp(g_Config.m_ClAutoEmoteShiftDelay, 0, 3000);
+		// 先让轮盘留一段时间给你选表情；到时间才收起轮盘、开始发
+		if(!s_WheelClosedThisPress)
+		{
+			if(s_WheelShownMs <= 0.0)
+			{
+				s_WheelShownMs = Now;
+				s_LastShiftMs = Now - (double)StartDelay; // 轮盘一收就立刻发第一条
+			}
+			else if(Now - s_WheelShownMs >= (double)StartDelay)
+			{
+				GameClient()->m_Emoticon.SuppressWheel(true);
+				s_WheelClosedThisPress = true;
+			}
+		}
+		else
+			GameClient()->m_Emoticon.SuppressWheel(true); // 一直压制，否则按住 Shift 会又弹出来
+
+		if(s_WheelClosedThisPress)
+		{
+			const int Interval = std::clamp(g_Config.m_ClAutoEmoteShiftInterval, 30, 2000);
+			if(Now - s_LastShiftMs >= (double)Interval)
+			{
+				s_LastShiftMs = Now;
+				int Id = GameClient()->m_Emoticon.SelectedEmote(); // 用游戏内轮盘当前悬停的表情
+				CNetMsg_Cl_Emoticon Msg;
+				Msg.m_Emoticon = std::clamp(Id, 0, 15);
+				Client()->SendPackMsgActive(&Msg, MSGFLAG_VITAL);
+			}
+		}
+	}
+	else
+	{
+		GameClient()->m_Emoticon.SuppressWheel(false);
+		s_WheelShownMs = 0.0;
+		s_WheelClosedThisPress = false;
+	}
 
 	// 11) 爱心好友进服问候
 	static bool s_SeenValid[MAX_CLIENTS];
