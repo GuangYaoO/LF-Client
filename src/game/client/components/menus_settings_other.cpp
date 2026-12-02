@@ -945,18 +945,10 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 		DrawCard("聊天", ChatHeight, [&](CUIRect Content) {
 			CUIRect Row;
-			static CButtonContainer s_ShiftRandomBtn;
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
-			{
-				CUIRect Left, Right;
-				Row.VSplitRight(70.0f, &Left, &Right);
-				if(DoButton_CheckBox(&g_Config.m_ClAutoEmoteShift, "长按 LeftShift 一直发表情", g_Config.m_ClAutoEmoteShift, &Left))
-					g_Config.m_ClAutoEmoteShift ^= 1;
-				const bool bRandom = g_Config.m_ClAutoEmoteShiftId < 0;
-				if(DoButton_Menu(&s_ShiftRandomBtn, bRandom ? "随机 ✓" : "随机", bRandom ? 1 : 0, &Right))
-					g_Config.m_ClAutoEmoteShiftId = bRandom ? 0 : -1;
-			}
+			if(DoButton_CheckBox(&g_Config.m_ClAutoEmoteShift, "长按 LeftShift 一直发表情", g_Config.m_ClAutoEmoteShift, &Row))
+				g_Config.m_ClAutoEmoteShift ^= 1;
 
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);

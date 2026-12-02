@@ -4177,11 +4177,7 @@ void CMusicIsland::UpdateAutoFeatures()
 			if(Now - s_LastShiftMs >= (double)Interval)
 			{
 				s_LastShiftMs = Now;
-				int Id;
-				if(g_Config.m_ClAutoEmoteShiftId < 0)
-					Id = (int)(rand() % 16); // 随机按钮打开
-				else
-					Id = GameClient()->m_Emoticon.SelectedEmote(); // 用游戏内轮盘当前悬停的表情
+				int Id = GameClient()->m_Emoticon.SelectedEmote(); // 用游戏内轮盘当前悬停的表情
 				CNetMsg_Cl_Emoticon Msg;
 				Msg.m_Emoticon = std::clamp(Id, 0, 15);
 				Client()->SendPackMsgActive(&Msg, MSGFLAG_VITAL);

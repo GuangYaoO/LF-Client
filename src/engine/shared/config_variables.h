@@ -237,7 +237,6 @@ MACRO_CONFIG_INT(ClAutoEmoteHammeredId, cl_auto_emote_hammered_id, 7, -1, 15, CF
 MACRO_CONFIG_INT(ClAutoEmoteWater, cl_auto_emote_water, 0, 0, 2, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Emote when you fall into the water: 0 = off, 1 = random, 2 = fixed id")
 MACRO_CONFIG_INT(ClAutoEmoteWaterId, cl_auto_emote_water_id, 7, -1, 15, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Fixed emoticon id for cl_auto_emote_water (random when -1)")
 MACRO_CONFIG_INT(ClAutoEmoteShift, cl_auto_emote_shift, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Spam emotes while LeftShift is held down")
-MACRO_CONFIG_INT(ClAutoEmoteShiftId, cl_auto_emote_shift_id, 7, -1, 15, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Emoticon id for cl_auto_emote_shift (random each send when -1)")
 MACRO_CONFIG_INT(ClAutoEmoteShiftInterval, cl_auto_emote_shift_interval, 150, 30, 2000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Milliseconds between emotes while LeftShift is held")
 MACRO_CONFIG_INT(ClAutoEmoteShiftDelay, cl_auto_emote_shift_delay, 400, 0, 3000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Delay in milliseconds before the first emote is sent while LeftShift is held (time to pick from the wheel)")
 MACRO_CONFIG_STR(ClAutoChatKeyword, cl_auto_chat_keyword, 63, "", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Auto reply when a chat message contains this keyword (empty = off)")
