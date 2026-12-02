@@ -53,6 +53,13 @@
 const char *CMusicIsland::NeteaseNowPlayingTitle()
 {
 	static char s_aTitle[256] = "";
+	static int64_t s_LastRead = 0;
+	// 500ms 内复用上次结果。EnumWindows 会遍历所有顶层窗口、每个窗口开一次进程句柄，
+	// 每帧都跑等于每秒几十万次系统调用，窗口多时会直接拖慢帧时间。
+	// 换歌检测晚半秒没有感知，用这个换掉每帧的开销。
+	if(s_LastRead != 0 && time_get() - s_LastRead < time_freq() / 2)
+		return s_aTitle;
+	s_LastRead = time_get();
 	s_aTitle[0] = 0;
 
 	struct SFindCtx

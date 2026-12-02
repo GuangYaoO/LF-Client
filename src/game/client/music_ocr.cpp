@@ -181,7 +181,11 @@ static void WideToUtf8(const std::wstring &W, char *pOut, size_t OutSize)
 static SoftwareBitmap MakeOcrBitmap(const std::vector<uint8_t> &vPixels, int W, int H)
 {
 	// 反色：网易云是深色主题（亮字暗底），Windows OCR 对「浅底深字」明显更准。
-	std::vector<uint8_t> vInverted(vPixels.size());
+	// 复用同一块缓冲：每轮新建 8MB 会反复触发大块分配和缺页，
+	// 只有工作线程用到，不需要加锁。
+	static std::vector<uint8_t> s_vInverted;
+	s_vInverted.resize(vPixels.size());
+	std::vector<uint8_t> &vInverted = s_vInverted;
 	for(size_t i = 0; i + 3 < vPixels.size(); i += 4)
 	{
 		vInverted[i + 0] = 255 - vPixels[i + 0];
@@ -221,7 +225,9 @@ static void CaptureAndRecognize()
 	Snap.m_Tick = time_get();
 
 	HWND hWnd = FindNeteaseWindow();
-	std::vector<uint8_t> vPixels;
+	// 同理，整窗 BGRA 约 8MB，复用容量避免每轮重新分配。
+	static std::vector<uint8_t> s_vPixels;
+	std::vector<uint8_t> &vPixels = s_vPixels;
 	int W = 0, H = 0;
 	if(!hWnd || !CaptureWindow(hWnd, vPixels, W, H) || !s_Engine)
 	{
@@ -295,8 +301,8 @@ static void WorkerLoop()
 		}
 		CaptureAndRecognize();
 		// 每次都要整窗 PrintWindow + 全图反色 + OCR，1.5 秒一次在跑图时纯属白白抢 CPU。
-		// 歌词同步本身是按行对齐的，4 秒一次的校正完全够用。
-		std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+		// 歌词同步本身是按行对齐的，8 秒一次的校正完全够用。
+		std::this_thread::sleep_for(std::chrono::milliseconds(8000));
 	}
 }
 
