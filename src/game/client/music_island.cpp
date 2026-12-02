@@ -726,12 +726,15 @@ void CMusicIsland::StartCoverFetch(const char *pSongId, const char *pSongName)
 		return;
 	s_CoverCacheQQ = false;
 	s_CoverDirectActive = false;
-	// 换歌才清零重试计数；同一首歌的重试继续累计
+	// 换歌才清零重试计数和时长；同一首歌的重试继续累计，也不该把已经拿到的时长抹掉。
+	// 时长清零必须留在这里：走到下面缓存命中会直接 return，不会再去请求 detail，
+	// 若在那之后才清零，缓存命中的歌就永远没有总时长了。
 	if(str_comp(s_aCoverLastId, pSongId) != 0)
 	{
 		str_copy(s_aCoverLastId, pSongId, sizeof(s_aCoverLastId));
 		s_CoverTries = 0;
 		s_CoverRetryAt = 0;
+		s_SongDurationMs = 0;
 	}
 	if(s_pCoverReq)
 	{
@@ -751,7 +754,6 @@ void CMusicIsland::StartCoverFetch(const char *pSongId, const char *pSongName)
 		s_CoverCircleValid = false;
 	}
 	str_copy(s_aCoverSong, s_aLastTitle[0] ? s_aLastTitle : pSongName, sizeof(s_aCoverSong));
-	s_SongDurationMs = 0;
 	// 先看磁盘缓存：同曲第二次播放（或断网时）就能秒出图
 	if(CoverCacheLoad(Storage(), Graphics(), pSongId, false))
 	{
@@ -2598,8 +2600,11 @@ void CMusicIsland::Render(float Width, float Height)
 		PosMs += (int64_t)s_LagCompMs;
 	if(PosMs < 0)
 		PosMs = 0;
-	if(s_SongDurationMs > 0 && PosMs > s_SongDurationMs)
-		PosMs = s_SongDurationMs;
+	// 截断要和显示用同一个口径：显示走 EffectiveSongDurationMs（含歌词兜底），
+	// 这里若只认 s_SongDurationMs，总时长未知时进度会一路超过末尾，显示成「05:30 / 04:00」。
+	const int64_t EffDurMs = EffectiveSongDurationMs();
+	if(EffDurMs > 0 && PosMs > EffDurMs)
+		PosMs = EffDurMs;
 
 	// ---- OCR 校正：从网易云界面反推真实播放位置 ----
 	// 只在没有 SMTC（绝大多数网易云版本都是这样）时才有意义：抓到的歌词句标定一次，
