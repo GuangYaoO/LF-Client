@@ -575,10 +575,24 @@ namespace
 			"if((' '+lis[i].className+' ').indexOf(' current ')>=0){c=lis[i].textContent;"
 			"if(i+1<lis.length)n=lis[i+1].textContent;break}}"
 			"const clean=t=>(t||'').split('|').join('/').trim().slice(0,120);"
-			"let cu='';const im=document.images;"
-			"for(let i=0;i<im.length;i++){const v=im[i].currentSrc||im[i].src||'';"
-			"if(v.indexOf('126.net')>=0||v.indexOf('qqmusic')>=0||v.indexOf('y.qq.com')>=0){"
-			"cu=v.slice(0,300);if(im[i].width>=60)break}}"
+			// 取「面积最大的那张 126.net 图」当封面：新版客户端把播放条换成了
+			// CSS Modules 的哈希 class，老的 .m-playbar 已经不存在；而页面上还有
+			// 表情包、头像、推荐位等一堆 126.net 小图，取第一个必然抓错。
+			// 当前封面（Cover_xxx 容器里那张）是页面上最大的 126.net 图。
+			// 另外这些图的 src 是 orpheus://cache/?http://... 的 CEF 缓存键，
+			// 直接拿去下载会失败，必须把前缀剥掉只留真实 CDN 地址。
+			"let cu='',ba=0;const im=document.images;"
+			"for(let i=0;i<im.length;i++){let v=im[i].currentSrc||im[i].src||'';"
+			"if(v.indexOf('126.net')<0&&v.indexOf('qqmusic')<0&&v.indexOf('y.qq.com')<0)continue;"
+			"const hi=v.indexOf('http');if(v.indexOf('orpheus://')===0&&hi>0)v=v.slice(hi);"
+			"if(v.indexOf('http')!==0)continue;"
+			// 客户端默认只放行 HTTPS（http_allow_insecure=0），http 会直接被拒，这里先升级
+			"if(v.indexOf('http://')===0)v='https://'+v.slice(7);"
+			// 原始地址带 thumbnail/type=webp，下回来是 WebP，WIC 不一定解得开；
+			// 只留路径再要一张 100x100 的 JPG，体积和解码都更稳。
+			"const qi=v.indexOf('?');if(qi>0)v=v.slice(0,qi);"
+			"if(v.indexOf('126.net')>=0)v+='?param=100y100';"
+			"const ar=im[i].width*im[i].height;if(ar>ba){ba=ar;cu=v.slice(0,300)}}"
 			// 第 6 段：当前歌曲的网易云 id。播放器链接里带 song?id=xxx，
 			// 用 id 去 song/detail 拿封面比拿歌名去搜准得多，也不依赖 CEF 缓存键。
 			// 必须先找底部播放条里的链接：整页第一个 song?id= 往往是播放列表里的某一首，
