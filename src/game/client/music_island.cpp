@@ -119,7 +119,6 @@ const char *CMusicIsland::NeteaseNowPlayingTitle()
 }
 #endif
 
-
 // ---- 「开词提示」小窗：点「词」从关→开时先弹出来，提示先校准再开 ---
 static bool s_LyricAskOpen = false;
 static int64_t s_LyricAskOpenTime = 0; // 弹窗出现的时刻，用来算 3.5 秒自动收
@@ -1718,12 +1717,9 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 	}
 }
 
-
 // ---- 按 H 弹出的网易云迷你播放器（鼠标可点按钮控制播放）----
 static bool s_MusicPlayerOpen = false;
 static bool s_HWasDown = false;
-
-
 
 // 用 Windows 媒体键控制网易云（实测 keybd_event 有效，WM_APPCOMMAND 无效）
 // Vk: VK_MEDIA_NEXT_TRACK=0xB0 PREV=0xB1 PLAY_PAUSE=0xB3
@@ -1846,7 +1842,6 @@ static std::string SanitizeSwapName(const char *pName)
 	}
 	return Out;
 }
-
 
 void MusicIslandNotifySwap(const char *pFromName, int Seconds)
 {
@@ -3823,7 +3818,6 @@ bool CMusicIsland::OnInput(const IInput::CEvent &Event)
 	return false;
 }
 
-
 void CMusicIsland::SetOpen(bool Open)
 {
 	if(s_MusicPlayerOpen == Open)
@@ -3942,25 +3936,6 @@ static void AutoCopySkin(CGameClient *pClient, int FromId)
 	g_Config.m_ClPlayerColorBody = From.m_ColorBody;
 	g_Config.m_ClPlayerColorFeet = From.m_ColorFeet;
 	str_copy(g_Config.m_ClPlayerSkin, From.m_aSkinName);
-}
-
-/** 把某个玩家的名字抄成「名字.」（名字太长会被截断）。 */
-static void AutoCopyName(CGameClient *pClient, int FromId)
-{
-	if(FromId < 0 || FromId >= MAX_CLIENTS)
-		return;
-	char aName[64];
-	str_copy(aName, pClient->m_aClients[FromId].m_aName, sizeof(aName));
-	// 名字上限是 16 字节（含结尾 null）。要再加一个 '.'，名字本身最多只能占 14 字节，
-	// 否则 str_copy 会把中文从中间切断变乱码。按字节截断后修掉半个 UTF-8 字符。
-	if(strlen(aName) > sizeof(g_Config.m_PlayerName) - 2)
-	{
-		aName[sizeof(g_Config.m_PlayerName) - 2] = 0;
-		str_utf8_fix_truncation(aName);
-	}
-	char aFinal[64];
-	str_format(aFinal, sizeof(aFinal), "%s.", aName);
-	str_copy(g_Config.m_PlayerName, aFinal, sizeof(g_Config.m_PlayerName));
 }
 
 /** 把刚改的名字/皮肤推给服务器，当场生效（设置面板改信息就是走这个）。 */
