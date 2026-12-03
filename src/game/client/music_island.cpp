@@ -53,6 +53,13 @@
 const char *CMusicIsland::NeteaseNowPlayingTitle()
 {
 	static char s_aTitle[256] = "";
+	static int64_t s_LastRead = 0;
+	// 500ms 内复用上次结果。EnumWindows 会遍历所有顶层窗口、每个窗口开一次进程句柄，
+	// 每帧都跑等于每秒几十万次系统调用，窗口多时会直接拖慢帧时间。
+	// 换歌检测晚半秒没有感知，用这个换掉每帧的开销。
+	if(s_LastRead != 0 && time_get() - s_LastRead < time_freq() / 2)
+		return s_aTitle;
+	s_LastRead = time_get();
 	s_aTitle[0] = 0;
 
 	struct SFindCtx
@@ -112,7 +119,6 @@ const char *CMusicIsland::NeteaseNowPlayingTitle()
 }
 #endif
 
-
 // ---- 「开词提示」小窗：点「词」从关→开时先弹出来，提示先校准再开 ---
 static bool s_LyricAskOpen = false;
 static int64_t s_LyricAskOpenTime = 0; // 弹窗出现的时刻，用来算 3.5 秒自动收
@@ -159,6 +165,7 @@ static char s_aCoverUrlLast[512] = ""; // 最近一次从 CDP 拿到的封面地
 static char s_aCoverSongIdLast[32] = ""; // 最近一次「认下来的」歌曲 id（判重）
 static char s_aCoverSongIdSeen[32] = ""; // 正在观察中的歌曲 id（换歌瞬间 DOM 还是旧的，要连续读到才认）
 static int s_CoverSongIdSeenCount = 0;
+static int64_t s_CoverSongIdSeenSince = 0; // 这个 id 是从什么时候开始被连续读到的（按时间确认用）
 static bool s_CoverDirectActive = false; // 当前这次封面抓取走的是 CDP 直连地址
 static double s_CoverStaleAt = 0.0;    // 换歌后旧图还能挂多久（避免一闪就空白）
 // 当前识别到的纯歌名。挪到文件作用域是为了让封面抓取知道「这张封面是给哪首歌的」，
@@ -186,9 +193,26 @@ static bool s_IsPlaying = false;
 // 网易/QQ 图床偶尔会超时或返回坏图，一失败整张封面就没了；DEMO 重播、同曲循环播放时
 // 也没必要每次都重新下载。抓到的 JPEG 原样存到 %APPDATA%\DDNet\cover_cache，
 // 下次同曲直接读盘解码，秒出图，也不再受网络波动影响。
+// 歌名指纹：缓存文件名带上它，等于给「id → 封面」再加一道歌名校验。
+// 只按 id 存的话，id 抓错（换歌瞬间读到上一首的链接）会直接命中别人的封面，
+// 而且因为是缓存命中，detail 那条歌名校验根本不会跑。
+static uint32_t CoverNameHash(const char *pName)
+{
+	uint32_t Hash = 2166136261u;
+	for(const char *p = pName; p && *p; p++)
+	{
+		Hash ^= (uint8_t)*p;
+		Hash *= 16777619u;
+	}
+	return Hash;
+}
+
 static void CoverCachePath(const char *pKey, bool QQ, char *pOut, size_t OutSize)
 {
-	str_format(pOut, OutSize, "cover_cache/%c%s.jpg", QQ ? 'q' : 'n', pKey);
+	if(s_aCoverSong[0])
+		str_format(pOut, OutSize, "cover_cache/%c%s_%08x.jpg", QQ ? 'q' : 'n', pKey, CoverNameHash(s_aCoverSong));
+	else
+		str_format(pOut, OutSize, "cover_cache/%c%s.jpg", QQ ? 'q' : 'n', pKey);
 }
 
 // 把 RGBA 数据变成两张纹理：原图和按圆周裁掉 alpha 的圆图。
@@ -208,6 +232,12 @@ static bool ApplyCoverRgba(IGraphics *pGfx, const std::vector<uint8_t> &vRgba, i
 		pGfx->UnloadTexture(&s_CoverTex);
 	s_CoverTex = pGfx->LoadTextureRawMove(Image, 0);
 	s_CoverTexValid = true;
+	// 新图已经生效：把「封面所属歌名」对齐到当前歌名。
+	// 缓存命中走的也是这个函数，所以对齐必须放在这里——放在调用方的话，
+	// 「换歌后旧图最多挂 3 秒」的清理逻辑会把刚显示的图当成旧图卸掉。
+	if(s_aLastTitle[0])
+		str_copy(s_aCoverSong, s_aLastTitle, sizeof(s_aCoverSong));
+	s_CoverStaleAt = 0.0;
 
 	// 同一张图再裁一份圆的：中心为圆、圆外 alpha 清零、边缘 1.5px 抗锯齿
 	std::vector<uint8_t> vCircle = vRgba;
@@ -726,12 +756,15 @@ void CMusicIsland::StartCoverFetch(const char *pSongId, const char *pSongName)
 		return;
 	s_CoverCacheQQ = false;
 	s_CoverDirectActive = false;
-	// 换歌才清零重试计数；同一首歌的重试继续累计
+	// 换歌才清零重试计数和时长；同一首歌的重试继续累计，也不该把已经拿到的时长抹掉。
+	// 时长清零必须留在这里：走到下面缓存命中会直接 return，不会再去请求 detail，
+	// 若在那之后才清零，缓存命中的歌就永远没有总时长了。
 	if(str_comp(s_aCoverLastId, pSongId) != 0)
 	{
 		str_copy(s_aCoverLastId, pSongId, sizeof(s_aCoverLastId));
 		s_CoverTries = 0;
 		s_CoverRetryAt = 0;
+		s_SongDurationMs = 0;
 	}
 	if(s_pCoverReq)
 	{
@@ -740,18 +773,11 @@ void CMusicIsland::StartCoverFetch(const char *pSongId, const char *pSongName)
 	}
 	if(str_comp(s_aCoverLastId, pSongId) == 0 && s_CoverTexValid)
 		return; // 这张封面已经拿到了，别重复抓
-	if(s_CoverTexValid)
-	{
-		Graphics()->UnloadTexture(&s_CoverTex);
-		s_CoverTexValid = false;
-	}
-	if(s_CoverCircleValid)
-	{
-		Graphics()->UnloadTexture(&s_CoverCircleTex);
-		s_CoverCircleValid = false;
-	}
+	// 这里刻意不卸旧图：新图下来之前让上一张继续挂着。
+	// 原来在这里 UnloadTexture，换歌时会「先闪一下空白、两三秒后才回来」——
+	// 因为请求要时间，这中间纹理是空的。真正的替换在 ApplyCoverRgba 里做，
+	// 那里是「加载新纹理 → 卸旧纹理」同一帧完成，不会闪。
 	str_copy(s_aCoverSong, s_aLastTitle[0] ? s_aLastTitle : pSongName, sizeof(s_aCoverSong));
-	s_SongDurationMs = 0;
 	// 先看磁盘缓存：同曲第二次播放（或断网时）就能秒出图
 	if(CoverCacheLoad(Storage(), Graphics(), pSongId, false))
 	{
@@ -797,16 +823,7 @@ void CMusicIsland::StartCoverFetchQQ(const char *pAlbumMid)
 		s_pCoverReq->Abort();
 		s_pCoverReq = nullptr;
 	}
-	if(s_CoverTexValid)
-	{
-		Graphics()->UnloadTexture(&s_CoverTex);
-		s_CoverTexValid = false;
-	}
-	if(s_CoverCircleValid)
-	{
-		Graphics()->UnloadTexture(&s_CoverCircleTex);
-		s_CoverCircleValid = false;
-	}
+	// 同 StartCoverFetch：不提前卸旧图，避免换歌时闪空白；替换在 ApplyCoverRgba 里做
 	str_copy(s_aCoverSong, s_aLastTitle[0] ? s_aLastTitle : s_aLyricTitle, sizeof(s_aCoverSong));
 	// QQ 专辑封面同样先查缓存
 	if(CoverCacheLoad(Storage(), Graphics(), pAlbumMid, true))
@@ -889,6 +906,15 @@ void CMusicIsland::StartCoverFetchDirect(const char *pUrl, const char *pSongName
 		str_format(aBad, sizeof(aBad), "COVER cdp url 不可下载: %.40s", pUrl);
 		AutoLog(aBad);
 		return;
+	}
+	// 图床给的地址可能是 http，而 DDNet 的 HTTP 客户端默认只放行 HTTPS
+	// （http_allow_insecure 默认 0），http 会直接返回 CURLE_UNSUPPORTED_PROTOCOL，
+	// 表现就是每帧 state=-1 失败重试。这里统一升级成 https，不依赖用户去改全局开关。
+	if(str_startswith(aPlain, "http://"))
+	{
+		char aHttps[600];
+		str_format(aHttps, sizeof(aHttps), "https://%s", aPlain + 7);
+		str_copy(aPlain, aHttps, sizeof(aPlain));
 	}
 	char *pQ = (char *)str_find(aPlain, "?");
 	if(pQ)
@@ -1026,6 +1052,11 @@ void CMusicIsland::UpdateCover()
 				if(ApplyCoverRgba(Graphics(), vRgba, ImgW, ImgH))
 				{
 					s_CoverTries = 0;
+					// 新图已经显示：把「封面所属歌名」对齐到当前歌名。
+					// 否则下面那段「换歌后旧图最多挂 3 秒」的清理逻辑会把它当成旧图卸掉，
+					// 表现就是「闪一下 → 空白两三秒 → 又回来」。
+					str_copy(s_aCoverSong, s_aLastTitle, sizeof(s_aCoverSong));
+					s_CoverStaleAt = 0.0;
 					// 存盘，下次同曲直接用缓存，不再依赖网络
 					CoverCacheSave(Storage(), s_aCoverLastId, s_CoverCacheQQ, pImgData, ImgLen);
 					char aDiag[160];
@@ -1073,7 +1104,10 @@ void CMusicIsland::CoverFailed()
 		if(s_CoverTries >= 2)
 		{
 			s_CoverTries = 0;
-			s_CoverRetryAt = 0;
+			// 判重标记也要清：否则下一首换了地址也触发不了，封面会一直停在上一张。
+			// 但必须留退避，否则会变成「每帧重抓一次」的死循环（日志里一秒几十条）。
+			s_aCoverUrlLast[0] = 0;
+			s_CoverRetryAt = time_get() + (int64_t)(time_freq() * 5);
 			str_copy(s_aLyricDiag, "COVER fallback search", sizeof(s_aLyricDiag));
 			return;
 		}
@@ -1683,12 +1717,9 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 	}
 }
 
-
 // ---- 按 H 弹出的网易云迷你播放器（鼠标可点按钮控制播放）----
 static bool s_MusicPlayerOpen = false;
 static bool s_HWasDown = false;
-
-
 
 // 用 Windows 媒体键控制网易云（实测 keybd_event 有效，WM_APPCOMMAND 无效）
 // Vk: VK_MEDIA_NEXT_TRACK=0xB0 PREV=0xB1 PLAY_PAUSE=0xB3
@@ -1811,7 +1842,6 @@ static std::string SanitizeSwapName(const char *pName)
 	}
 	return Out;
 }
-
 
 void MusicIslandNotifySwap(const char *pFromName, int Seconds)
 {
@@ -2199,14 +2229,14 @@ void CMusicIsland::Render(float Width, float Height)
 			const bool SongChanged = s_aCoverSong[0] && str_comp(s_aCoverSong, s_aLastTitle) != 0;
 			if(!s_CoverTexValid || SongChanged)
 			{
-				const char *pFallbackId = s_aLyricId[0] ? s_aLyricId : s_aCoverSongIdLast;
-				if(pFallbackId[0] && s_aLastTitle[0])
-				{
-					char aDiag[300];
-					str_format(aDiag, sizeof(aDiag), "COVER watchdog id=%s title=%s tex=%d", pFallbackId, s_aLastTitle, s_CoverTexValid ? 1 : 0);
-					AutoLog(aDiag);
-					StartCoverFetch(pFallbackId, s_aLastTitle);
-				}
+				// 只清判重标记，让「CDP 封面地址」那条路在下一帧重抓。
+				// 不再用 songId 兜底：新版页面没有 song?id= 链接，这里的 id 多半来自歌词搜索，
+				// 指向的是同名的另一个版本；而且那条路还会先卸旧图，换歌时就变成「闪一下、空白两三秒」。
+				s_aCoverUrlLast[0] = 0;
+				s_aCoverSongIdLast[0] = 0;
+				char aDiag[220];
+				str_format(aDiag, sizeof(aDiag), "COVER watchdog 重置判重 title=%s tex=%d", s_aLastTitle, s_CoverTexValid ? 1 : 0);
+				AutoLog(aDiag);
 			}
 		}
 	}
@@ -2351,6 +2381,9 @@ void CMusicIsland::Render(float Width, float Height)
 		if(pTitle && pTitle[0] && str_comp(pTitle, s_aLastTitle) != 0)
 		{
 			str_copy(s_aLastTitle, pTitle, sizeof(s_aLastTitle));
+			// 换歌：封面判重标记清零。CDP 那边的地址如果没跟着变（页面还没重绘、
+			// 或者连接正好断着），不清这个就会一直挂着上一首的封面不换。
+			s_aCoverUrlLast[0] = 0;
 			{
 				// 换歌时把三个来源都记一行：CDP 的 id、CDP 的图地址、歌词搜索的状态。
 				// 哪一边空了，一眼就能看出封面是从哪条路断的。
@@ -2381,30 +2414,44 @@ void CMusicIsland::Render(float Width, float Height)
 		s_bPlaying = Cdp.m_Playing;
 		s_IsPlaying = Cdp.m_Playing;
 
-		// 封面优先用 CDP 读到的歌曲 id 走 song/detail：id 精确，不靠歌名搜索碰运气，
+		// 封面优先用 CDP 直接读到的封面 URL：那是网易云页面当前显示的那张图，换歌同步更新。
+		// 走 songId + song/detail 看着更"精确"，但同名不同版本（电影版/精选集/现场版）
+		// 会拿到另一版的封面，而歌名校验对这种情况完全无效——歌名本来就一样。
+		if(Cdp.m_aCoverUrl[0] && str_comp(s_aCoverUrlLast, Cdp.m_aCoverUrl) != 0 && time_get() >= s_CoverRetryAt)
+		{
+			str_copy(s_aCoverUrlLast, Cdp.m_aCoverUrl, sizeof(s_aCoverUrlLast));
+			char aDiag[360];
+			str_format(aDiag, sizeof(aDiag), "COVER url title=%s url=%s", s_aLastTitle, Cdp.m_aCoverUrl);
+			AutoLog(aDiag);
+			StartCoverFetchDirect(Cdp.m_aCoverUrl, s_aLastTitle);
+		}
+		// 页面没给封面地址时才退回 songId：id 精确，不靠歌名搜索碰运气，
 		// 也不碰那个 CEF 缓存键（orpheus://cache/?...，CDN 上根本不存在这个对象）。
-		// 换歌那一两帧里 DOM 还挂着上一首的链接，所以一个 id 要连续三次读到才认，
+		// 换歌那一两帧里 DOM 还挂着上一首的链接，所以一个 id 要连续读到并稳定一段时间才认，
 		// 否则就会「A 的图刚换上又被弹回上一首」，表现成隔一首才对一次。
-		if(Cdp.m_aSongId[0])
+		else if(Cdp.m_aSongId[0])
 		{
 			if(str_comp(s_aCoverSongIdSeen, Cdp.m_aSongId) != 0)
 			{
 				str_copy(s_aCoverSongIdSeen, Cdp.m_aSongId, sizeof(s_aCoverSongIdSeen));
+				s_CoverSongIdSeenSince = time_get();
 				s_CoverSongIdSeenCount = 1;
 			}
 			else if(s_CoverSongIdSeenCount < 8)
 				s_CoverSongIdSeenCount++;
 
-			if(s_CoverSongIdSeenCount >= 3 && str_comp(s_aCoverSongIdLast, Cdp.m_aSongId) != 0 && time_get() >= s_CoverRetryAt)
+			// 必须同时满足「读到 3 次」和「持续 300ms」：CDP 每 100ms 才采一次样，
+			// 而 OnUpdate 一帧才 2ms，只按帧计数的话三次只跨几毫秒，换歌瞬间的旧链接照样能混过去。
+			const bool IdStable = s_CoverSongIdSeenCount >= 3 &&
+				time_get() - s_CoverSongIdSeenSince >= (int64_t)(time_freq() * 0.3);
+			if(IdStable && str_comp(s_aCoverSongIdLast, Cdp.m_aSongId) != 0 && time_get() >= s_CoverRetryAt)
 			{
 				str_copy(s_aCoverSongIdLast, Cdp.m_aSongId, sizeof(s_aCoverSongIdLast));
+				char aDiag[200];
+				str_format(aDiag, sizeof(aDiag), "COVER songid=%s title=%s", Cdp.m_aSongId, s_aLastTitle);
+				AutoLog(aDiag);
 				StartCoverFetch(Cdp.m_aSongId, s_aLastTitle);
 			}
-		}
-		else if(Cdp.m_aCoverUrl[0] && str_comp(s_aCoverUrlLast, Cdp.m_aCoverUrl) != 0 && time_get() >= s_CoverRetryAt)
-		{
-			str_copy(s_aCoverUrlLast, Cdp.m_aCoverUrl, sizeof(s_aCoverUrlLast));
-			StartCoverFetchDirect(Cdp.m_aCoverUrl, s_aLastTitle);
 		}
 
 		// 用「网易云自己高亮的那一句」当锚点：它和音频严格对齐，
@@ -2488,6 +2535,8 @@ void CMusicIsland::Render(float Width, float Height)
 		if(pTitle && pTitle[0] && str_comp(pTitle, s_aLastTitle) != 0)
 		{
 			str_copy(s_aLastTitle, pTitle, sizeof(s_aLastTitle));
+			// 换歌：封面判重标记清零（同上）
+			s_aCoverUrlLast[0] = 0;
 			// 换歌：OCR 的判定状态要重来
 			s_OcrSeenIdx = -1;
 			s_OcrSeenSince = 0;
@@ -2598,8 +2647,11 @@ void CMusicIsland::Render(float Width, float Height)
 		PosMs += (int64_t)s_LagCompMs;
 	if(PosMs < 0)
 		PosMs = 0;
-	if(s_SongDurationMs > 0 && PosMs > s_SongDurationMs)
-		PosMs = s_SongDurationMs;
+	// 截断要和显示用同一个口径：显示走 EffectiveSongDurationMs（含歌词兜底），
+	// 这里若只认 s_SongDurationMs，总时长未知时进度会一路超过末尾，显示成「05:30 / 04:00」。
+	const int64_t EffDurMs = EffectiveSongDurationMs();
+	if(EffDurMs > 0 && PosMs > EffDurMs)
+		PosMs = EffDurMs;
 
 	// ---- OCR 校正：从网易云界面反推真实播放位置 ----
 	// 只在没有 SMTC（绝大多数网易云版本都是这样）时才有意义：抓到的歌词句标定一次，
@@ -2868,11 +2920,13 @@ void CMusicIsland::Render(float Width, float Height)
 	const float Gap = 8.0f;
 
 	// 换歌后旧封面先保留一会儿：新图没下来之前别闪成空白。
-	// 但只在「确实有抓取在跑」时才多等；没有抓取就 3 秒内撤掉旧图，
-	// 否则一旦新歌一直抓不到，岛上就会永远挂着上一首的封面。
+	// 原来没有抓取时只留 3 秒，但 SMTC 的歌名和 CDP 的封面地址有时序差——
+	// 新图已经显示、歌名还没切过来的那几秒里，这段逻辑会把刚显示的新图当成旧图卸掉，
+	// 表现就是「闪一下又回来」。放宽到 30 秒，足够覆盖这个时间差；
+	// 真的抓不到封面时 30 秒后照样会撤掉，不会永远挂着上一首。
 	if((s_CoverTexValid || s_CoverCircleValid) && str_comp(s_aCoverSong, s_aLastTitle) != 0)
 	{
-		const double KeepSec = s_CoverStage != 0 ? 12.0 : 3.0;
+		const double KeepSec = 30.0;
 		if(s_CoverStaleAt <= 0.0)
 		{
 			s_CoverStaleAt = IslandNowSec();
@@ -3764,7 +3818,6 @@ bool CMusicIsland::OnInput(const IInput::CEvent &Event)
 	return false;
 }
 
-
 void CMusicIsland::SetOpen(bool Open)
 {
 	if(s_MusicPlayerOpen == Open)
@@ -3883,25 +3936,6 @@ static void AutoCopySkin(CGameClient *pClient, int FromId)
 	g_Config.m_ClPlayerColorBody = From.m_ColorBody;
 	g_Config.m_ClPlayerColorFeet = From.m_ColorFeet;
 	str_copy(g_Config.m_ClPlayerSkin, From.m_aSkinName);
-}
-
-/** 把某个玩家的名字抄成「名字.」（名字太长会被截断）。 */
-static void AutoCopyName(CGameClient *pClient, int FromId)
-{
-	if(FromId < 0 || FromId >= MAX_CLIENTS)
-		return;
-	char aName[64];
-	str_copy(aName, pClient->m_aClients[FromId].m_aName, sizeof(aName));
-	// 名字上限是 16 字节（含结尾 null）。要再加一个 '.'，名字本身最多只能占 14 字节，
-	// 否则 str_copy 会把中文从中间切断变乱码。按字节截断后修掉半个 UTF-8 字符。
-	if(strlen(aName) > sizeof(g_Config.m_PlayerName) - 2)
-	{
-		aName[sizeof(g_Config.m_PlayerName) - 2] = 0;
-		str_utf8_fix_truncation(aName);
-	}
-	char aFinal[64];
-	str_format(aFinal, sizeof(aFinal), "%s.", aName);
-	str_copy(g_Config.m_PlayerName, aFinal, sizeof(g_Config.m_PlayerName));
 }
 
 /** 把刚改的名字/皮肤推给服务器，当场生效（设置面板改信息就是走这个）。 */
