@@ -2,6 +2,8 @@
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 #include "scoreboard.h"
 
+#include "ui_clay.h"
+
 #include <base/dbg.h>
 #include <base/time.h>
 
@@ -27,7 +29,7 @@
 static constexpr float MARGIN = 10.0f;
 static constexpr const char *SCOREBOARD_CURSOR_BIND_NAME = "toggle_scoreboard_cursor";
 static constexpr float ROUNDING = 7.5f;
-static constexpr ColorRGBA BACKGROUND_COLOR(0.0f, 0.0f, 0.0f, 0.5f);
+static constexpr ColorRGBA BACKGROUND_COLOR(0.11f, 0.135f, 0.19f, 0.78f);
 
 static constexpr float POPUP_WIDTH = 110.0f;
 
@@ -301,6 +303,7 @@ void CScoreboard::RenderTitleBar(CUIRect TitleBar, int Team, const char *pTitle)
 void CScoreboard::RenderGoals(CUIRect Goals)
 {
 	Goals.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	UiClayPanel(Graphics(), Goals, ROUNDING);
 	Goals.VMargin(5.0f, &Goals);
 
 	const float FontSize = 10.0f;
@@ -329,6 +332,7 @@ void CScoreboard::RenderGoals(CUIRect Goals)
 void CScoreboard::RenderSpectators(CUIRect Spectators)
 {
 	Spectators.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	UiClayPanel(Graphics(), Spectators, ROUNDING);
 	constexpr float SpectatorCut = 5.0f;
 	Spectators.Margin(SpectatorCut, &Spectators);
 
@@ -715,7 +719,8 @@ void CScoreboard::RenderScoreboard(CUIRect Scoreboard, int Team, int CountStart,
 				(GameClient()->m_Snap.m_SpecInfo.m_SpectatorId == SPEC_FREEVIEW && pInfo->m_Local) ||
 				(GameClient()->m_Snap.m_SpecInfo.m_Active && pInfo->m_ClientId == GameClient()->m_Snap.m_SpecInfo.m_SpectatorId))
 			{
-				Row.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.25f), IGraphics::CORNER_ALL, RoundRadius);
+				Row.Draw(ColorRGBA(0.62f, 0.72f, 0.92f, 0.55f), IGraphics::CORNER_ALL, RoundRadius);
+				UiClayButton(Graphics(), Row, RoundRadius, true);
 			}
 
 			const CGameClient::CClientData &ClientData = GameClient()->m_aClients[pInfo->m_ClientId];
@@ -740,7 +745,8 @@ void CScoreboard::RenderScoreboard(CUIRect Scoreboard, int Team, int CountStart,
 					Ui()->HotItem() == &Player.m_TimeTooltipId ||
 					(Ui()->IsPopupOpen(&m_ScoreboardPopupContext) && m_ScoreboardPopupContext.m_ClientId == pInfo->m_ClientId))
 				{
-					Row.Draw(ColorRGBA(0.7f, 0.7f, 0.7f, 0.7f), IGraphics::CORNER_ALL, RoundRadius);
+					Row.Draw(ColorRGBA(0.78f, 0.84f, 0.95f, 0.42f), IGraphics::CORNER_ALL, RoundRadius);
+					UiClayButton(Graphics(), Row, RoundRadius, false);
 				}
 			}
 
@@ -930,6 +936,7 @@ void CScoreboard::RenderMouseHint(CUIRect MouseHint)
 	// content-sized pill, top center in the available space
 	CUIRect Pill = {MouseHint.x + (MouseHint.w - PillWidth) / 2.0f, MouseHint.y, PillWidth, PillHeight};
 	Pill.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	UiClayPanel(Graphics(), Pill, ROUNDING);
 
 	CUIRect Content = Pill;
 	Content.x += (Pill.w - ContentWidth) / 2.0f;
@@ -954,6 +961,7 @@ void CScoreboard::RenderMouseHint(CUIRect MouseHint)
 	// floating chip, vertically centered in the pill
 	Chip.HMargin((Chip.h - (FontSize + 2 * KeycapPaddingY)) / 2.0f, &Chip);
 	Chip.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.15f), IGraphics::CORNER_ALL, KeycapRadius);
+	UiClayButton(Graphics(), Chip, KeycapRadius, false);
 
 	Ui()->DoLabel(&Label, aHint, FontSize, TEXTALIGN_ML);
 	Ui()->DoLabel(&Chip, pChipText, FontSize, TEXTALIGN_MC);
@@ -1006,7 +1014,14 @@ void CScoreboard::OnRender()
 	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
 		return;
 
-	if(!IsActive())
+	const bool AnimActive = IsActive();
+	const float AnimDelta = std::clamp(Client()->RenderFrameTime(), 0.0f, 0.1f);
+	if(AnimActive)
+		m_Anim = std::min(1.0f, m_Anim + AnimDelta / 0.20f);
+	else
+		m_Anim = std::max(0.0f, m_Anim - AnimDelta / 0.15f);
+
+	if(!AnimActive && m_Anim <= 0.0f)
 	{
 		// lock mouse if scoreboard was opened by being dead or game pause
 		if(m_MouseUnlocked)
@@ -1015,6 +1030,9 @@ void CScoreboard::OnRender()
 		}
 		return;
 	}
+
+	const float AnimEase = m_Anim * m_Anim * (3.0f - 2.0f * m_Anim);
+	const float AnimOffset = -(1.0f - AnimEase) * 20.0f;
 
 	if(!GameClient()->m_Menus.IsActive() && !GameClient()->m_Chat.IsActive())
 	{
@@ -1040,7 +1058,7 @@ void CScoreboard::OnRender()
 
 	const float ScoreboardWidth = !Teams && NumPlayers <= 16 ? ScoreboardSmallWidth : 750.0f;
 
-	CUIRect Scoreboard = {(Screen.w - ScoreboardWidth) / 2.0f, 75.0f, ScoreboardWidth, 355.0f + TitleHeight};
+	CUIRect Scoreboard = {(Screen.w - ScoreboardWidth) / 2.0f, 75.0f + AnimOffset, ScoreboardWidth, 355.0f + TitleHeight};
 	CScoreboardRenderState RenderState{};
 
 	if(Teams)
@@ -1124,6 +1142,7 @@ void CScoreboard::OnRender()
 	else
 	{
 		Scoreboard.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+		UiClayPanel(Graphics(), Scoreboard, ROUNDING);
 
 		const char *pTitle;
 		if(pGameInfoObj && (pGameInfoObj->m_GameStateFlags & GAMESTATEFLAG_GAMEOVER))

@@ -2,6 +2,8 @@
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 #include "menus.h"
 
+#include "ui_clay.h"
+
 #include <base/io.h>
 #include <base/str.h>
 
@@ -26,180 +28,20 @@
 #include <vector>
 #include <algorithm>
 
-// ---- 静态 UI 粘土质感 ----
-// 三张运行时烘焙的小贴图（data/ 下的新 PNG 会被 CMake 的 GLOB 漏收录），全局只烘一次。
-// 所有 alpha 在四条边上都收到 0，画到卡片上时不会露出矩形边界，也就不会穿过图案
-static IGraphics::CTextureHandle s_ClayFaceTex;
-static bool s_ClayFaceTried = false;
-static IGraphics::CTextureHandle s_ClayRimTex;
-static bool s_ClayRimTried = false;
-
-// 左右两侧的软化：靠边 8% 收到 0
-static float ClaySideFade(float u)
-{
-	const float e = std::min(u, 1.0f - u) / 0.08f;
-	const float t = std::clamp(e, 0.0f, 1.0f);
-	return t * t * (3.0f - 2.0f * t);
-}
-
-static void EnsureClayTextures(IGraphics *pGfx)
-{
-	if(!s_ClayFaceTried)
-	{
-		s_ClayFaceTried = true;
-		// 512x512：上亮下暗的竖向柔光，两侧淡出。
-		// 分辨率要够高（卡片在屏幕上有 1500px 宽），并且逐点加 ±1 的抖动：
-		// 8 位 alpha 只有 256 级，长渐变必然出现一阶一阶的色带，抖动能把台阶打散成看不见的细砂
-		const int W = 512;
-		const int H = 512;
-		CImageInfo Image;
-		Image.m_Width = W;
-		Image.m_Height = H;
-		Image.m_Format = CImageInfo::FORMAT_RGBA;
-		Image.Allocate();
-		uint32_t Seed = 0x9e3779b9u;
-		for(int y = 0; y < H; y++)
-		{
-			const float v = (y + 0.5f) / (float)H;
-			const float Vert = std::clamp(1.0f - v, 0.0f, 1.0f);
-			const float V = Vert * Vert * (0.35f + 0.65f * Vert);
-			for(int x = 0; x < W; x++)
-			{
-				Seed = Seed * 1664525u + 1013904223u;
-				const float Dither = (float)((Seed >> 24) & 3u) * 0.5f - 0.75f;
-				const float u = (x + 0.5f) / (float)W;
-				const float A = V * ClaySideFade(u);
-				const int Alpha = (int)(A * 255.0f + Dither + 0.5f);
-				uint8_t *p = Image.m_pData + ((size_t)y * W + x) * 4;
-				p[0] = 255;
-				p[1] = 255;
-				p[2] = 255;
-				p[3] = (uint8_t)std::clamp(Alpha, 0, 255);
-			}
-		}
-		s_ClayFaceTex = pGfx->LoadTextureRawMove(Image, 0);
-	}
-
-	if(!s_ClayRimTried)
-	{
-		s_ClayRimTried = true;
-		// 64x32：从顶边往下 12px 内快速衰减的边光，两侧同样淡出
-		const int W = 64;
-		const int H = 32;
-		CImageInfo Image;
-		Image.m_Width = W;
-		Image.m_Height = H;
-		Image.m_Format = CImageInfo::FORMAT_RGBA;
-		Image.Allocate();
-		for(int y = 0; y < H; y++)
-		{
-			const float d = (float)y;
-			const float Vert = expf(-d / 5.0f);
-			for(int x = 0; x < W; x++)
-			{
-				const float u = (x + 0.5f) / (float)W;
-				const float A = Vert * ClaySideFade(u);
-				uint8_t *p = Image.m_pData + ((size_t)y * W + x) * 4;
-				p[0] = 255;
-				p[1] = 255;
-				p[2] = 255;
-				p[3] = (uint8_t)(A * 255.0f + 0.5f);
-			}
-		}
-		s_ClayRimTex = pGfx->LoadTextureRawMove(Image, 0);
-	}
-}
-
-static void DrawClayQuad(IGraphics *pGfx, IGraphics::CTextureHandle Tex, const CUIRect &Rect, const ColorRGBA &Color, bool Additive)
-{
-	if(Additive)
-		pGfx->BlendAdditive();
-	else
-		pGfx->BlendNormal();
-	pGfx->WrapClamp();
-	pGfx->TextureSet(Tex);
-	pGfx->QuadsBegin();
-	pGfx->SetColor(Color.r, Color.g, Color.b, Color.a);
-	const IGraphics::CQuadItem Quad(Rect.x, Rect.y, Rect.w, Rect.h);
-	pGfx->QuadsDrawTL(&Quad, 1);
-	pGfx->QuadsEnd();
-	pGfx->WrapNormal();
-	pGfx->BlendNormal();
-}
-
-// vU0/vV0 是左上角 UV，vU1/vV1 是右下角 UV（配合 QuadsSetSubsetFree 做旋转/翻转）
-static void DrawClayQuadUV(IGraphics *pGfx, IGraphics::CTextureHandle Tex, const CUIRect &Rect, const ColorRGBA &Color,
-	float vU0, float vV0, float vU1, float vV1)
-{
-	pGfx->BlendNormal();
-	pGfx->WrapClamp();
-	pGfx->TextureSet(Tex);
-	pGfx->QuadsBegin();
-	// 左上、右上、左下、右下
-	pGfx->QuadsSetSubsetFree(vU0, vV0, vU1, vV0, vU0, vV1, vU1, vV1);
-	pGfx->SetColor(Color.r, Color.g, Color.b, Color.a);
-	const IGraphics::CQuadItem Quad(Rect.x, Rect.y, Rect.w, Rect.h);
-	pGfx->QuadsDrawTL(&Quad, 1);
-	pGfx->QuadsEnd();
-	pGfx->WrapNormal();
-}
-
-// 选中的实心按钮：底色本来就亮，边光要更强才有厚度，否则会糊成一块平色
-static void DrawClayButtonStrong(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
-{
-	EnsureClayTextures(pGfx);
-	if(!s_ClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
-		return;
-	(void)Rounding;
-	const float Band = std::min(Rect.h * 0.48f, 16.0f);
-	DrawClayQuad(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, Band), ColorRGBA(1.0f, 1.0f, 1.0f, 0.33f), false);
-	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - Band, Rect.w, Band),
-		ColorRGBA(0.0f, 0.0f, 0.0f, 0.35f), 0.0f, 1.0f, 1.0f, 0.0f);
-}
-
-// 按钮用的轻量粘土：只叠顶边亮 + 底边暗，按钮太矮，铺满主体渐变会糊掉文字
-static void DrawClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
-{
-	EnsureClayTextures(pGfx);
-	if(!s_ClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
-		return;
-	(void)Rounding;
-	const float Band = std::min(Rect.h * 0.45f, 14.0f);
-	DrawClayQuad(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, Band), ColorRGBA(1.0f, 1.0f, 1.0f, 0.15f), false);
-	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - Band, Rect.w, Band),
-		ColorRGBA(0.0f, 0.0f, 0.0f, 0.16f), 0.0f, 1.0f, 1.0f, 0.0f);
-}
-
+// 粘土层统一放在 ui_clay.h，设置页与记分板共用；这里只保留调用别名
 static void DrawGlassPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
 {
-	EnsureClayTextures(pGfx);
-	if(!s_ClayFaceTex.IsValid() || Rect.w <= 24.0f || Rect.h <= 24.0f)
-		return;
+	UiClayPanel(pGfx, Rect, Rounding);
+}
 
-	// 主体：上亮下暗，四条边 alpha 都归零，所以贴在圆角卡片上不会露直角
-	DrawClayQuad(pGfx, s_ClayFaceTex, Rect, ColorRGBA(1.0f, 1.0f, 1.0f, 0.16f), false);
+static void DrawClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	UiClayButton(pGfx, Rect, Rounding, false);
+}
 
-	if(!s_ClayRimTex.IsValid())
-		return;
-
-	// 四条边的边光走同一张贴图和同一个 alpha，保证四周粗细一致：
-	// 上边提亮、下边压暗、左右两侧各画一条（转 90° 取 UV）
-	const float Band = 20.0f;
-	const float L = std::min(Band, Rect.w * 0.5f);
-	const float T = std::min(Band, Rect.h * 0.5f);
-
-	// 上：亮端贴顶边
-	CUIRect RimTop(Rect.x, Rect.y, Rect.w, T);
-	DrawClayQuad(pGfx, s_ClayRimTex, RimTop, ColorRGBA(1.0f, 1.0f, 1.0f, 0.14f), false);
-	// 下：亮端贴底边（纵向翻转 UV）
-	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - T, Rect.w, T),
-		ColorRGBA(0.0f, 0.0f, 0.0f, 0.20f), 0.0f, 1.0f, 1.0f, 0.0f);
-	// 左：亮端贴左边
-	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, L, Rect.h),
-		ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f), 0.0f, 0.0f, 0.0f, 1.0f);
-	// 右：亮端贴右边
-	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x + Rect.w - L, Rect.y, L, Rect.h),
-		ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f), 0.0f, 1.0f, 0.0f, 0.0f);
+static void DrawClayButtonStrong(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	UiClayButton(pGfx, Rect, Rounding, true);
 }
 
 // 绑定按钮上显示的键名：鼠标两个侧键用中文，其余用引擎自带的名字
