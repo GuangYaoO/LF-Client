@@ -1390,9 +1390,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		struct SChangelog
 		{
 			const char *pVer;
-			const char *apLines[3];
+			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
+			{"20.6.4", {"修胶囊贴图底色被乘成黑：有色胶囊（按钮玻璃高光、歌词胶囊）现在显示真实颜色", "封面外圈与播放键加光斑辉光：加法叠一层柔光，不走离屏后处理，开销可忽略", "歌词随开关从中间摊开、消失时向两侧收拢；收起动画不再先出框后出进度条", "退出或重启音乐软件后，歌词与辉光按时收起，不再残留在屏幕上"}},
+			{"20.6.3", {"呼吸光晕改为按当前范围实时烘焙，修范围拉小时光晕被压成一条矩形", "修岛体 1px 高光描边被画成半透明黑，大范围时两侧出现一道暗线", "「呼吸灯强度」改名「呼吸灯范围」：只改光晕厚度，不改亮度"}},
 			{"20.6.2", {"网易云封面全面修复：适配新版播放器页面、封面地址自动升 https、切歌立即刷新", "修封面显示后闪没、缓存命中丢总时长、进度条时长算错", "降卡顿：窗口标题读取加缓存，歌词 OCR 间隔 8 秒并复用缓冲"}},
 			{"20.6.1", {"恢复「长按 Shift 连发表情」：按住左键 Shift 连续发送轮盘悬停的表情", "灵动岛标题自适应与省略号截断改二分查找，呼吸灯 20 层降至 14 层", "展开态文本宽度缓存扩到 16 条，减少逐帧重复测量"}},
 			{"20.6", {"F1 控制台显示游戏内光标，不再用系统箭头", "更新脚本只等自己这一份进程，修掉替换卡住", "支持 20.6.01 这类三段版本号"}},
@@ -1402,7 +1404,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		};
 		const int LogCount = (int)(sizeof(aLog) / sizeof(aLog[0]));
 
-		DrawWidePanel(12.0f + 18.0f + 6.0f + (float)LogCount * 72.0f + 10.0f, [&](CUIRect Content) {
+		DrawWidePanel(12.0f + 18.0f + 6.0f + (float)LogCount * 87.0f + 10.0f, [&](CUIRect Content) {
 			CUIRect TitleRect, Body;
 			Content.HSplitTop(18.0f, &TitleRect, &Body);
 			TextRender()->TextColor(1.0f, 0.92f, 0.78f, 1.0f);
@@ -1425,7 +1427,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				Ui()->DoLabel(&Tag, aLog[i].pVer, 10.0f, TEXTALIGN_MC);
 
 				Body.HSplitTop(3.0f, nullptr, &Body);
-				for(int j = 0; j < 3; j++)
+				for(int j = 0; j < 4; j++)
 				{
 					if(!aLog[i].apLines[j])
 						break;

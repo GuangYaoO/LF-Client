@@ -1035,6 +1035,11 @@ void MusicCdpEnsurePort()
 	}).detach();
 }
 
+bool MusicCdpIsRestarting()
+{
+	return g_EnsurePortRunning.load();
+}
+
 #else // 非 Windows
 
 #include <game/client/music_cdp.h>
@@ -1052,6 +1057,7 @@ const char *MusicCdpDiag()
 }
 
 void MusicCdpEnsurePort() {}
+bool MusicCdpIsRestarting() { return false; }
 void MusicCdpCommand(const char *) {}
 
 #endif
