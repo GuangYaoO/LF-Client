@@ -26,6 +26,106 @@
 #include <vector>
 #include <algorithm>
 
+// ---- 静态 UI 假玻璃：垂直渐变 + 细噪点 + 顶部高光条 ----
+// 三张都是运行时烘焙（data/ 下的新 PNG 会被 CMake 的 GLOB 漏收录），全局只烘一次
+static IGraphics::CTextureHandle s_GlassFaceTex;
+static bool s_GlassFaceTried = false;
+static IGraphics::CTextureHandle s_GlassTopTex;
+static bool s_GlassTopTried = false;
+
+static void EnsureGlassTextures(IGraphics *pGfx)
+{
+	if(!s_GlassFaceTried)
+	{
+		s_GlassFaceTried = true;
+		// 128x128：上半部白渐变（到 70% 高度收干净）+ 全幅细噪点，一次拉伸到卡片
+		const int N = 128;
+		CImageInfo Image;
+		Image.m_Width = N;
+		Image.m_Height = N;
+		Image.m_Format = CImageInfo::FORMAT_RGBA;
+		Image.Allocate();
+		uint32_t Seed = 0x9e3779b9u;
+		for(int y = 0; y < N; y++)
+			for(int x = 0; x < N; x++)
+			{
+				Seed = Seed * 1664525u + 1013904223u;
+				const float Grain = (float)((Seed >> 16) & 0x3ffu) / 1023.0f;
+				const float v = (y + 0.5f) / (float)N;
+				const float Grad = std::clamp(1.0f - v / 0.7f, 0.0f, 1.0f);
+				const float A = std::clamp(Grad * 0.75f + Grain * 0.25f, 0.0f, 1.0f);
+				uint8_t *p = Image.m_pData + ((size_t)y * N + x) * 4;
+				p[0] = 255;
+				p[1] = 255;
+				p[2] = 255;
+				p[3] = (uint8_t)(A * 255.0f + 0.5f);
+			}
+		s_GlassFaceTex = pGfx->LoadTextureRawMove(Image, 0);
+	}
+
+	if(!s_GlassTopTried)
+	{
+		s_GlassTopTried = true;
+		// 64x1：两头收干净、中间最亮的水平渐变，用来做顶部那道高光
+		const int N = 64;
+		CImageInfo Image;
+		Image.m_Width = N;
+		Image.m_Height = 1;
+		Image.m_Format = CImageInfo::FORMAT_RGBA;
+		Image.Allocate();
+		for(int x = 0; x < N; x++)
+		{
+			const float u = (x + 0.5f) / (float)N;
+			const float A = sinf(u * 3.14159265f);
+			uint8_t *p = Image.m_pData + (size_t)x * 4;
+			p[0] = 255;
+			p[1] = 255;
+			p[2] = 255;
+			p[3] = (uint8_t)(A * 255.0f + 0.5f);
+		}
+		s_GlassTopTex = pGfx->LoadTextureRawMove(Image, 0);
+	}
+}
+
+// 圆角卡片上叠一层玻璃质感：主体走 Normal（要能压暗，加法会在亮背景上发白），
+// 只有顶部高光条用加法，因为它本质就是提亮
+static void DrawGlassPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	EnsureGlassTextures(pGfx);
+	if(s_GlassFaceTex.IsValid())
+	{
+		// 往里缩一个圆角半径，纹理是方块，避免四个角露在圆角外面
+		CUIRect Inner = Rect;
+		Inner.Margin(Rounding, &Inner);
+		if(Inner.w > 1.0f && Inner.h > 1.0f)
+		{
+			pGfx->WrapClamp();
+			pGfx->TextureSet(s_GlassFaceTex);
+			pGfx->BlendNormal();
+			pGfx->QuadsBegin();
+			pGfx->SetColor(1.0f, 1.0f, 1.0f, 0.11f);
+			const IGraphics::CQuadItem Quad(Inner.x, Inner.y, Inner.w, Inner.h);
+			pGfx->QuadsDrawTL(&Quad, 1);
+			pGfx->QuadsEnd();
+			pGfx->WrapNormal();
+		}
+	}
+	if(s_GlassTopTex.IsValid())
+	{
+		const float BarW = Rect.w * 0.40f;
+		pGfx->WrapClamp();
+		pGfx->TextureSet(s_GlassTopTex);
+		pGfx->BlendAdditive();
+		pGfx->QuadsBegin();
+		pGfx->SetColor(1.0f, 1.0f, 1.0f, 0.10f);
+		const IGraphics::CQuadItem Bar(Rect.x + (Rect.w - BarW) / 2.0f, Rect.y + 1.0f, BarW, 1.6f);
+		pGfx->QuadsDrawTL(&Bar, 1);
+		pGfx->QuadsEnd();
+		pGfx->BlendNormal();
+		pGfx->WrapNormal();
+	}
+}
+
 // 绑定按钮上显示的键名：鼠标两个侧键用中文，其余用引擎自带的名字
 static void BindKeyLabel(char *pBuf, int BufSize, int Key)
 {
@@ -273,6 +373,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			CUIRect Fill = Panel;
 			Fill.Margin(1.5f, &Fill);
 			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.42f), IGraphics::CORNER_ALL, 11.0f);
+			DrawGlassPanel(Graphics(), Fill, 11.0f);
 			Fill.Margin(12.0f, &Fill);
 			RenderContent(Fill);
 		}
