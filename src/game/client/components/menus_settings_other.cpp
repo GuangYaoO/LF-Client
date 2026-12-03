@@ -26,104 +26,180 @@
 #include <vector>
 #include <algorithm>
 
-// ---- 静态 UI 假玻璃：垂直渐变 + 细噪点 + 顶部高光条 ----
-// 三张都是运行时烘焙（data/ 下的新 PNG 会被 CMake 的 GLOB 漏收录），全局只烘一次
-static IGraphics::CTextureHandle s_GlassFaceTex;
-static bool s_GlassFaceTried = false;
-static IGraphics::CTextureHandle s_GlassTopTex;
-static bool s_GlassTopTried = false;
+// ---- 静态 UI 粘土质感 ----
+// 三张运行时烘焙的小贴图（data/ 下的新 PNG 会被 CMake 的 GLOB 漏收录），全局只烘一次。
+// 所有 alpha 在四条边上都收到 0，画到卡片上时不会露出矩形边界，也就不会穿过图案
+static IGraphics::CTextureHandle s_ClayFaceTex;
+static bool s_ClayFaceTried = false;
+static IGraphics::CTextureHandle s_ClayRimTex;
+static bool s_ClayRimTried = false;
 
-static void EnsureGlassTextures(IGraphics *pGfx)
+// 左右两侧的软化：靠边 8% 收到 0
+static float ClaySideFade(float u)
 {
-	if(!s_GlassFaceTried)
+	const float e = std::min(u, 1.0f - u) / 0.08f;
+	const float t = std::clamp(e, 0.0f, 1.0f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static void EnsureClayTextures(IGraphics *pGfx)
+{
+	if(!s_ClayFaceTried)
 	{
-		s_GlassFaceTried = true;
-		// 128x128：上半部白渐变（到 70% 高度收干净）+ 全幅细噪点，一次拉伸到卡片
-		const int N = 128;
+		s_ClayFaceTried = true;
+		// 512x512：上亮下暗的竖向柔光，两侧淡出。
+		// 分辨率要够高（卡片在屏幕上有 1500px 宽），并且逐点加 ±1 的抖动：
+		// 8 位 alpha 只有 256 级，长渐变必然出现一阶一阶的色带，抖动能把台阶打散成看不见的细砂
+		const int W = 512;
+		const int H = 512;
 		CImageInfo Image;
-		Image.m_Width = N;
-		Image.m_Height = N;
+		Image.m_Width = W;
+		Image.m_Height = H;
 		Image.m_Format = CImageInfo::FORMAT_RGBA;
 		Image.Allocate();
 		uint32_t Seed = 0x9e3779b9u;
-		for(int y = 0; y < N; y++)
-			for(int x = 0; x < N; x++)
+		for(int y = 0; y < H; y++)
+		{
+			const float v = (y + 0.5f) / (float)H;
+			const float Vert = std::clamp(1.0f - v, 0.0f, 1.0f);
+			const float V = Vert * Vert * (0.35f + 0.65f * Vert);
+			for(int x = 0; x < W; x++)
 			{
 				Seed = Seed * 1664525u + 1013904223u;
-				const float Grain = (float)((Seed >> 16) & 0x3ffu) / 1023.0f;
-				const float v = (y + 0.5f) / (float)N;
-				const float Grad = std::clamp(1.0f - v / 0.7f, 0.0f, 1.0f);
-				const float A = std::clamp(Grad * 0.75f + Grain * 0.25f, 0.0f, 1.0f);
-				uint8_t *p = Image.m_pData + ((size_t)y * N + x) * 4;
+				const float Dither = (float)((Seed >> 24) & 3u) * 0.5f - 0.75f;
+				const float u = (x + 0.5f) / (float)W;
+				const float A = V * ClaySideFade(u);
+				const int Alpha = (int)(A * 255.0f + Dither + 0.5f);
+				uint8_t *p = Image.m_pData + ((size_t)y * W + x) * 4;
+				p[0] = 255;
+				p[1] = 255;
+				p[2] = 255;
+				p[3] = (uint8_t)std::clamp(Alpha, 0, 255);
+			}
+		}
+		s_ClayFaceTex = pGfx->LoadTextureRawMove(Image, 0);
+	}
+
+	if(!s_ClayRimTried)
+	{
+		s_ClayRimTried = true;
+		// 64x32：从顶边往下 12px 内快速衰减的边光，两侧同样淡出
+		const int W = 64;
+		const int H = 32;
+		CImageInfo Image;
+		Image.m_Width = W;
+		Image.m_Height = H;
+		Image.m_Format = CImageInfo::FORMAT_RGBA;
+		Image.Allocate();
+		for(int y = 0; y < H; y++)
+		{
+			const float d = (float)y;
+			const float Vert = expf(-d / 5.0f);
+			for(int x = 0; x < W; x++)
+			{
+				const float u = (x + 0.5f) / (float)W;
+				const float A = Vert * ClaySideFade(u);
+				uint8_t *p = Image.m_pData + ((size_t)y * W + x) * 4;
 				p[0] = 255;
 				p[1] = 255;
 				p[2] = 255;
 				p[3] = (uint8_t)(A * 255.0f + 0.5f);
 			}
-		s_GlassFaceTex = pGfx->LoadTextureRawMove(Image, 0);
-	}
-
-	if(!s_GlassTopTried)
-	{
-		s_GlassTopTried = true;
-		// 64x1：两头收干净、中间最亮的水平渐变，用来做顶部那道高光
-		const int N = 64;
-		CImageInfo Image;
-		Image.m_Width = N;
-		Image.m_Height = 1;
-		Image.m_Format = CImageInfo::FORMAT_RGBA;
-		Image.Allocate();
-		for(int x = 0; x < N; x++)
-		{
-			const float u = (x + 0.5f) / (float)N;
-			const float A = sinf(u * 3.14159265f);
-			uint8_t *p = Image.m_pData + (size_t)x * 4;
-			p[0] = 255;
-			p[1] = 255;
-			p[2] = 255;
-			p[3] = (uint8_t)(A * 255.0f + 0.5f);
 		}
-		s_GlassTopTex = pGfx->LoadTextureRawMove(Image, 0);
+		s_ClayRimTex = pGfx->LoadTextureRawMove(Image, 0);
 	}
 }
 
-// 圆角卡片上叠一层玻璃质感：主体走 Normal（要能压暗，加法会在亮背景上发白），
-// 只有顶部高光条用加法，因为它本质就是提亮
+static void DrawClayQuad(IGraphics *pGfx, IGraphics::CTextureHandle Tex, const CUIRect &Rect, const ColorRGBA &Color, bool Additive)
+{
+	if(Additive)
+		pGfx->BlendAdditive();
+	else
+		pGfx->BlendNormal();
+	pGfx->WrapClamp();
+	pGfx->TextureSet(Tex);
+	pGfx->QuadsBegin();
+	pGfx->SetColor(Color.r, Color.g, Color.b, Color.a);
+	const IGraphics::CQuadItem Quad(Rect.x, Rect.y, Rect.w, Rect.h);
+	pGfx->QuadsDrawTL(&Quad, 1);
+	pGfx->QuadsEnd();
+	pGfx->WrapNormal();
+	pGfx->BlendNormal();
+}
+
+// vU0/vV0 是左上角 UV，vU1/vV1 是右下角 UV（配合 QuadsSetSubsetFree 做旋转/翻转）
+static void DrawClayQuadUV(IGraphics *pGfx, IGraphics::CTextureHandle Tex, const CUIRect &Rect, const ColorRGBA &Color,
+	float vU0, float vV0, float vU1, float vV1)
+{
+	pGfx->BlendNormal();
+	pGfx->WrapClamp();
+	pGfx->TextureSet(Tex);
+	pGfx->QuadsBegin();
+	// 左上、右上、左下、右下
+	pGfx->QuadsSetSubsetFree(vU0, vV0, vU1, vV0, vU0, vV1, vU1, vV1);
+	pGfx->SetColor(Color.r, Color.g, Color.b, Color.a);
+	const IGraphics::CQuadItem Quad(Rect.x, Rect.y, Rect.w, Rect.h);
+	pGfx->QuadsDrawTL(&Quad, 1);
+	pGfx->QuadsEnd();
+	pGfx->WrapNormal();
+}
+
+// 选中的实心按钮：底色本来就亮，边光要更强才有厚度，否则会糊成一块平色
+static void DrawClayButtonStrong(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	EnsureClayTextures(pGfx);
+	if(!s_ClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
+		return;
+	(void)Rounding;
+	const float Band = std::min(Rect.h * 0.48f, 16.0f);
+	DrawClayQuad(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, Band), ColorRGBA(1.0f, 1.0f, 1.0f, 0.33f), false);
+	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - Band, Rect.w, Band),
+		ColorRGBA(0.0f, 0.0f, 0.0f, 0.35f), 0.0f, 1.0f, 1.0f, 0.0f);
+}
+
+// 按钮用的轻量粘土：只叠顶边亮 + 底边暗，按钮太矮，铺满主体渐变会糊掉文字
+static void DrawClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	EnsureClayTextures(pGfx);
+	if(!s_ClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
+		return;
+	(void)Rounding;
+	const float Band = std::min(Rect.h * 0.45f, 14.0f);
+	DrawClayQuad(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, Band), ColorRGBA(1.0f, 1.0f, 1.0f, 0.15f), false);
+	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - Band, Rect.w, Band),
+		ColorRGBA(0.0f, 0.0f, 0.0f, 0.16f), 0.0f, 1.0f, 1.0f, 0.0f);
+}
+
 static void DrawGlassPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
 {
-	EnsureGlassTextures(pGfx);
-	if(s_GlassFaceTex.IsValid())
-	{
-		// 往里缩一个圆角半径，纹理是方块，避免四个角露在圆角外面
-		CUIRect Inner = Rect;
-		Inner.Margin(Rounding, &Inner);
-		if(Inner.w > 1.0f && Inner.h > 1.0f)
-		{
-			pGfx->WrapClamp();
-			pGfx->TextureSet(s_GlassFaceTex);
-			pGfx->BlendNormal();
-			pGfx->QuadsBegin();
-			pGfx->SetColor(1.0f, 1.0f, 1.0f, 0.11f);
-			const IGraphics::CQuadItem Quad(Inner.x, Inner.y, Inner.w, Inner.h);
-			pGfx->QuadsDrawTL(&Quad, 1);
-			pGfx->QuadsEnd();
-			pGfx->WrapNormal();
-		}
-	}
-	if(s_GlassTopTex.IsValid())
-	{
-		const float BarW = Rect.w * 0.40f;
-		pGfx->WrapClamp();
-		pGfx->TextureSet(s_GlassTopTex);
-		pGfx->BlendAdditive();
-		pGfx->QuadsBegin();
-		pGfx->SetColor(1.0f, 1.0f, 1.0f, 0.10f);
-		const IGraphics::CQuadItem Bar(Rect.x + (Rect.w - BarW) / 2.0f, Rect.y + 1.0f, BarW, 1.6f);
-		pGfx->QuadsDrawTL(&Bar, 1);
-		pGfx->QuadsEnd();
-		pGfx->BlendNormal();
-		pGfx->WrapNormal();
-	}
+	EnsureClayTextures(pGfx);
+	if(!s_ClayFaceTex.IsValid() || Rect.w <= 24.0f || Rect.h <= 24.0f)
+		return;
+
+	// 主体：上亮下暗，四条边 alpha 都归零，所以贴在圆角卡片上不会露直角
+	DrawClayQuad(pGfx, s_ClayFaceTex, Rect, ColorRGBA(1.0f, 1.0f, 1.0f, 0.16f), false);
+
+	if(!s_ClayRimTex.IsValid())
+		return;
+
+	// 四条边的边光走同一张贴图和同一个 alpha，保证四周粗细一致：
+	// 上边提亮、下边压暗、左右两侧各画一条（转 90° 取 UV）
+	const float Band = 20.0f;
+	const float L = std::min(Band, Rect.w * 0.5f);
+	const float T = std::min(Band, Rect.h * 0.5f);
+
+	// 上：亮端贴顶边
+	CUIRect RimTop(Rect.x, Rect.y, Rect.w, T);
+	DrawClayQuad(pGfx, s_ClayRimTex, RimTop, ColorRGBA(1.0f, 1.0f, 1.0f, 0.14f), false);
+	// 下：亮端贴底边（纵向翻转 UV）
+	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - T, Rect.w, T),
+		ColorRGBA(0.0f, 0.0f, 0.0f, 0.20f), 0.0f, 1.0f, 1.0f, 0.0f);
+	// 左：亮端贴左边
+	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x, Rect.y, L, Rect.h),
+		ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f), 0.0f, 0.0f, 0.0f, 1.0f);
+	// 右：亮端贴右边
+	DrawClayQuadUV(pGfx, s_ClayRimTex, CUIRect(Rect.x + Rect.w - L, Rect.y, L, Rect.h),
+		ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f), 0.0f, 1.0f, 0.0f, 0.0f);
 }
 
 // 绑定按钮上显示的键名：鼠标两个侧键用中文，其余用引擎自带的名字
@@ -276,18 +352,17 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_aTabButtons[i], i, &Tab, BUTTONFLAG_LEFT))
 				s_Tab = i;
 			const bool Selected = s_Tab == i;
-			if(Selected)
-			{
-				Tab.Draw(ColorRGBA(aTabColors[i].r, aTabColors[i].g, aTabColors[i].b, 0.22f), IGraphics::CORNER_ALL, 10.0f);
-				CUIRect Underline;
-				Underline = Tab;
-				Underline.HSplitBottom(3.0f, &Underline, nullptr);
-				Underline.HMargin(1.5f, &Underline);
-				Underline.Draw(ColorRGBA(aTabColors[i].r, aTabColors[i].g, aTabColors[i].b, 0.95f), IGraphics::CORNER_ALL, 2.0f);
-			}
+				if(Selected)
+				{
+					// 选中态是一颗实心彩块：底色压深 14% 保证白字可读，再叠强边光做厚度
+					// （原来的 0.22 半透明 + 底部 3px 下划线在大 tab 上像一块没上完色的平片）
+					Tab.Draw(ColorRGBA(aTabColors[i].r * 0.86f, aTabColors[i].g * 0.86f, aTabColors[i].b * 0.86f, 0.97f), IGraphics::CORNER_ALL, 10.0f);
+					DrawClayButtonStrong(Graphics(), Tab, 10.0f);
+				}
 			else
 			{
 				Tab.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.11f : 0.05f), IGraphics::CORNER_ALL, 10.0f);
+				DrawClayButton(Graphics(), Tab, 10.0f);
 			}
 			TextRender()->TextColor(Selected ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(Hovered ? 0.92f : 0.70f, Hovered ? 0.95f : 0.74f, 1.0f, 1.0f));
 			Ui()->DoLabel(&Tab, apTabNames[i], 15.0f, TEXTALIGN_MC);
@@ -337,13 +412,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		if(!s_ScrollRegion.AddRect(Card))
 			return;
 		// 描边：整块铺一层低透明主色，再用略小一圈的深色板盖出 1.5px 的边
-		Card.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 12.0f);
+		Card.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 		CUIRect Fill = Card;
 		Fill.Margin(1.5f, &Fill);
-		Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.40f), IGraphics::CORNER_ALL, 11.0f);
-		CUIRect Gloss = Fill;
-		Gloss.HSplitTop(12.0f, &Gloss, nullptr);
-		Gloss.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.045f), IGraphics::CORNER_T, 10.0f);
+		Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+		DrawGlassPanel(Graphics(), Fill, 14.5f);
 
 		Card.Margin(CARD_MARGIN, &Card);
 		CUIRect CardTitle;
@@ -369,11 +442,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		Panel.h = PanelHeight;
 		if(s_ScrollRegion.AddRect(Panel))
 		{
-			Panel.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 12.0f);
+			Panel.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 			CUIRect Fill = Panel;
 			Fill.Margin(1.5f, &Fill);
-			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.42f), IGraphics::CORNER_ALL, 11.0f);
-			DrawGlassPanel(Graphics(), Fill, 11.0f);
+			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+			DrawGlassPanel(Graphics(), Fill, 15.0f);
 			Fill.Margin(12.0f, &Fill);
 			RenderContent(Fill);
 		}
@@ -1476,6 +1549,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_GiteeButton, 0, &GiteeRow, BUTTONFLAG_LEFT))
 				Client()->ViewLink("https://gitee.com/yangwxk/LF-Client");
 			GiteeRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GiteeHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), GiteeRow, 5.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			Ui()->DoLabel(&GiteeRow, "Gitee（国内）", 11.0f, TEXTALIGN_MC);
 
@@ -1483,6 +1557,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_GitHubButton, 0, &GhRow, BUTTONFLAG_LEFT))
 				Client()->ViewLink("https://github.com/GuangYaoO/LF-Client");
 			GhRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GitHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), GhRow, 5.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			Ui()->DoLabel(&GhRow, "GitHub", 11.0f, TEXTALIGN_MC);
 		});
@@ -1575,6 +1650,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 					s_KeyPickerScroll = 0;
 				}
 				AddKeyBtn.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, AddKeyHovered ? 0.40f : 0.24f), IGraphics::CORNER_ALL, 4.0f);
+				DrawClayButton(Graphics(), AddKeyBtn, 4.0f);
 				Ui()->DoLabel(&AddKeyBtn, "＋ 添加按键", 10.0f, TEXTALIGN_MC);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 				Body.HSplitTop(5.0f, nullptr, &Body);
@@ -2124,6 +2200,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			Panel.x = MainView.x + (MainView.w - PanelW) / 2.0f;
 			Panel.y = MainView.y + (MainView.h - PanelH) / 2.0f;
 			Panel.Draw(ColorRGBA(0.040f, 0.050f, 0.078f, 0.99f), IGraphics::CORNER_ALL, 12.0f);
+			DrawGlassPanel(Graphics(), Panel, 12.0f);
 
 			CUIRect TopStrip = Panel;
 			TopStrip.h = 2.0f;
@@ -2292,6 +2369,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				}
 			}
 			AddCmdBtn.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, AddCmdHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 4.0f);
+			DrawClayButton(Graphics(), AddCmdBtn, 4.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 0.95f);
 			Ui()->DoLabel(&AddCmdBtn, "＋ 添加指令", 10.0f, TEXTALIGN_MC);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2510,6 +2588,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				s_AddCmdOpen = false;
 			}
 			CloseRect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, CloseHovered ? 0.16f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), CloseRect, 5.0f);
 			TextRender()->TextColor(0.90f, 0.92f, 1.0f, 0.95f);
 			Ui()->DoLabel(&CloseRect, "×", 14.0f, TEXTALIGN_MC);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2528,6 +2607,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				AP.x = Panel.x + (Panel.w - AW) / 2.0f;
 				AP.y = Panel.y + (Panel.h - AH) / 2.0f;
 				AP.Draw(ColorRGBA(0.055f, 0.068f, 0.10f, 0.99f), IGraphics::CORNER_ALL, 10.0f);
+				DrawGlassPanel(Graphics(), AP, 10.0f);
 				CUIRect AStrip = AP;
 				AStrip.h = 2.0f;
 				AStrip.Draw(Accent, IGraphics::CORNER_TL | IGraphics::CORNER_TR, 10.0f);
@@ -2593,9 +2673,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				}
 
 				AddOk.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, HasCmd2 ? (OkHovered ? 0.95f : 0.75f) : 0.22f), IGraphics::CORNER_ALL, 5.0f);
+				DrawClayButton(Graphics(), AddOk, 5.0f);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, HasCmd2 ? 1.0f : 0.45f);
 				Ui()->DoLabel(&AddOk, "添加", 11.0f, TEXTALIGN_MC);
 				AddCancel.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, CancelHovered ? 0.18f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+				DrawClayButton(Graphics(), AddCancel, 5.0f);
 				TextRender()->TextColor(0.90f, 0.93f, 0.98f, 0.95f);
 				Ui()->DoLabel(&AddCancel, "取消", 11.0f, TEXTALIGN_MC);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2618,6 +2700,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		P.x = MainView.x + (MainView.w - PW) / 2.0f;
 		P.y = MainView.y + (MainView.h - PH) / 2.0f;
 		P.Draw(ColorRGBA(0.040f, 0.050f, 0.078f, 0.99f), IGraphics::CORNER_ALL, 12.0f);
+		DrawGlassPanel(Graphics(), P, 12.0f);
 		CUIRect Top2 = P;
 		Top2.h = 2.0f;
 		Top2.Draw(PickAccent, IGraphics::CORNER_TL | IGraphics::CORNER_TR, 12.0f);
@@ -2715,6 +2798,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		if(Ui()->DoButtonLogic(&s_PickCloseButton, 0, &Close2, BUTTONFLAG_LEFT))
 			s_KeyPickerOpen = false;
 		Close2.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Close2Hovered ? 0.16f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+		DrawClayButton(Graphics(), Close2, 5.0f);
 		TextRender()->TextColor(0.90f, 0.92f, 1.0f, 0.95f);
 		Ui()->DoLabel(&Close2, "×", 14.0f, TEXTALIGN_MC);
 		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
