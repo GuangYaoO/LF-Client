@@ -308,9 +308,12 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 	if(EmitState == 1)
 	{
 		s_AutoHammerWaitTicks++;
-		if(SnapWeapon == WEAPON_HAMMER || s_AutoHammerWaitTicks >= 2)
+		// 优先等快照确认；网络好时快照一 tick 就回来，实际等不到兜底。
+		// 兜底从 2 tick 压到 1 tick：m_WantedWeapon 下一 tick 才被服务器应用，
+		// 1 tick 已经是机制下限，再快就会拿旧武器开火。
+		if(SnapWeapon == WEAPON_HAMMER || s_AutoHammerWaitTicks >= 1)
 		{
-			// 服务器已经换上锤子（或固定 3 tick 已过，服务器必定换好）：下一 tick 才发开火沿
+			// 服务器已经换上锤子（或 1 tick 兜底已到）：下一 tick 才发开火沿
 			s_AutoHammerState = 2;
 			s_AutoHammerWaitTicks = 0;
 			AutoHammerLog("hammer ready, swing next", 0, 0);
