@@ -1,7 +1,7 @@
 {
-  "version": "20.6.2",
-  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6.2/LF-Client_20.6.2.zip",
-  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6.2/LF-Client_20.6.2.zip",
-  "sha256": "4B71452F39596CDDC0F619FE10FA66BC4F69DA2819973708277E5BDB10337BE6",
-  "notes": "20.6.2：修网易云封面——适配新版播放器页面、封面地址自动升 https、切歌立即刷新且不再闪烁；修封面缓存命中丢总时长与进度条时长算错；降卡顿（窗口标题读取加缓存、歌词 OCR 间隔 8 秒并复用缓冲）"
+  "version": "20.6.5",
+  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6.5/LF-Client_20.6.5.zip",
+  "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6.5/LF-Client_20.6.5.zip",
+  "sha256": "79F131F968FDB8F7BD7A074696B15B08DAC1FDF17357BD69AB68931748DA36B5",
+  "notes": "20.6.5：设置页与记分板统一粘土质感，卡片、通栏、弹窗、分类标签与按钮改用四边柔光加顶亮底暗；记分板选中行与悬停行换成实体高亮；按 Tab 开关记分板加滑入滑出过渡；修记分板面板沿对角线撕出暗缝的问题"
 }
