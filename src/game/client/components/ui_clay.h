@@ -3,7 +3,11 @@
 
    注意 QuadsDrawTL 的顶点纹理坐标顺序是顺时针 TL, TR, BR, BL
    （graphics_threaded.h 的 QuadsDrawTLImpl 里 index2 落在右下角），
-   之前按 TL,TR,BL,BR 传会沿四边形对角线撕出一道斜缝。 */
+   之前按 TL,TR,BL,BR 传会沿四边形对角线撕出一道斜缝。
+
+   边光带不能铺满整块矩形：矩形四角在圆角之外是空的，铺满会在四个角
+   各留下一块突出去的色斑。所以上下带左右缩进一个圆角半径、左右带上下
+   缩进一个圆角半径，并把 UV 同步收进同样的比例，衰减曲线位置不变。 */
 #ifndef GAME_CLIENT_COMPONENTS_UI_CLAY_H
 #define GAME_CLIENT_COMPONENTS_UI_CLAY_H
 
@@ -30,7 +34,7 @@ static void UiClayEnsureTextures(IGraphics *pGfx)
 	if(!s_UiClayFaceTried)
 	{
 		s_UiClayFaceTried = true;
-		// 512x512 竖向渐变，逐点加 ±1 抖动打散 8 位 alpha 的色带
+		// 512x512 竖向渐变，逐点加 +-1 抖动打散 8 位 alpha 的色带
 		const int W = 512;
 		const int H = 512;
 		CImageInfo Image;
@@ -106,13 +110,50 @@ static void UiClayQuad(IGraphics *pGfx, IGraphics::CTextureHandle Tex, const CUI
 	pGfx->WrapNormal();
 }
 
+// 上下两条横带：左右各缩进圆角半径，避开圆角外那两块空区域
+static void UiClayBandH(IGraphics *pGfx, const CUIRect &Rect, float Inset, float Y, float H,
+	const ColorRGBA &Color, bool BrightAtTop)
+{
+	const float W = Rect.w - Inset * 2.0f;
+	if(W <= 1.0f || H <= 0.5f)
+		return;
+	// UV 仍走满 0..1：贴图两端的 8% 淡出必须落在带子自己的两端，
+	// 若按缩进比例把 UV 收进来，带子末端会停在淡出中途，出现一道硬竖边
+	const float u0 = 0.0f;
+	const float u1 = 1.0f;
+	const CUIRect Band(Rect.x + Inset, Y, W, H);
+	if(BrightAtTop)
+		UiClayQuad(pGfx, s_UiClayRimTex, Band, Color, u0, 0.0f, u1, 0.0f, u1, 1.0f, u0, 1.0f);
+	else
+		UiClayQuad(pGfx, s_UiClayRimTex, Band, Color, u0, 1.0f, u1, 1.0f, u1, 0.0f, u0, 0.0f);
+}
+
+// 左右两条竖带：上下各缩进圆角半径（贴图旋转 90 度，v 沿水平方向走）
+static void UiClayBandV(IGraphics *pGfx, const CUIRect &Rect, float Inset, float X, float W,
+	const ColorRGBA &Color, bool BrightAtLeft)
+{
+	const float H = Rect.h - Inset * 2.0f;
+	if(H <= 1.0f || W <= 0.5f)
+		return;
+	const float v0 = 0.0f;
+	const float v1 = 1.0f;
+	const CUIRect Band(X, Rect.y + Inset, W, H);
+	if(BrightAtLeft)
+		UiClayQuad(pGfx, s_UiClayRimTex, Band, Color, 0.0f, v0, 0.0f, v1, 1.0f, v1, 1.0f, v0);
+	else
+		UiClayQuad(pGfx, s_UiClayRimTex, Band, Color, 0.0f, v1, 0.0f, v0, 1.0f, v0, 1.0f, v1);
+}
+
 // 整块面板的粘土：上亮下暗的主体 + 四边柔光
 static void UiClayPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding, float Strength = 1.0f)
 {
 	UiClayEnsureTextures(pGfx);
 	if(!s_UiClayFaceTex.IsValid() || Rect.w <= 24.0f || Rect.h <= 24.0f || Strength <= 0.0f)
 		return;
-	(void)Rounding;
+
+	// 缩进只让出 45% 的圆角半径：让满额会让光在圆角弧线之前就淡完，四角发死。
+	// 45% 时带子末端落在弧线内侧，且那里的 alpha 已经淡到 0，既不溢出也不出现硬边。
+	const float In = Rounding * 0.45f;
 
 	UiClayQuad(pGfx, s_UiClayFaceTex, Rect, ColorRGBA(1.0f, 1.0f, 1.0f, 0.16f * Strength),
 		0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
@@ -120,18 +161,10 @@ static void UiClayPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding, fl
 	// 边光带要够长才像光，太窄就是一条横带：上下各占一半高度、最多 72px
 	const float L = std::min(20.0f, Rect.w * 0.5f);
 	const float T = std::min(72.0f, Rect.h * 0.5f);
-	// 上：亮端贴顶边
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, T), ColorRGBA(1.0f, 1.0f, 1.0f, 0.14f * Strength),
-		0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-	// 下：亮端贴底边
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - T, Rect.w, T), ColorRGBA(0.0f, 0.0f, 0.0f, 0.20f * Strength),
-		0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
-	// 左：亮端贴左边
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x, Rect.y, L, Rect.h), ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength),
-		0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f);
-	// 右：亮端贴右边
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x + Rect.w - L, Rect.y, L, Rect.h), ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength),
-		0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f);
+	UiClayBandH(pGfx, Rect, In, Rect.y, T, ColorRGBA(1.0f, 1.0f, 1.0f, 0.14f * Strength), true);
+	UiClayBandH(pGfx, Rect, In, Rect.y + Rect.h - T, T, ColorRGBA(0.0f, 0.0f, 0.0f, 0.20f * Strength), false);
+	UiClayBandV(pGfx, Rect, In, Rect.x, L, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength), true);
+	UiClayBandV(pGfx, Rect, In, Rect.x + Rect.w - L, L, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength), false);
 }
 
 // 按钮用轻量版：只顶亮 + 底暗，不铺整块渐变，免得糊掉文字
@@ -140,14 +173,12 @@ static void UiClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding, b
 	UiClayEnsureTextures(pGfx);
 	if(!s_UiClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
 		return;
-	(void)Rounding;
+	const float In = Rounding * 0.45f;
 	const float Band = std::min(Rect.h * (Strong ? 0.48f : 0.45f), Strong ? 16.0f : 14.0f);
 	const float TopA = Strong ? 0.33f : 0.15f;
 	const float BotA = Strong ? 0.35f : 0.16f;
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x, Rect.y, Rect.w, Band), ColorRGBA(1.0f, 1.0f, 1.0f, TopA),
-		0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-	UiClayQuad(pGfx, s_UiClayRimTex, CUIRect(Rect.x, Rect.y + Rect.h - Band, Rect.w, Band), ColorRGBA(0.0f, 0.0f, 0.0f, BotA),
-		0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+	UiClayBandH(pGfx, Rect, In, Rect.y, Band, ColorRGBA(1.0f, 1.0f, 1.0f, TopA), true);
+	UiClayBandH(pGfx, Rect, In, Rect.y + Rect.h - Band, Band, ColorRGBA(0.0f, 0.0f, 0.0f, BotA), false);
 }
 
 #endif
