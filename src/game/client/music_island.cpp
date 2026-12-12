@@ -119,6 +119,7 @@ const char *CMusicIsland::NeteaseNowPlayingTitle()
 }
 #endif
 
+
 // ---- 「开词提示」小窗：点「词」从关→开时先弹出来，提示先校准再开 ---
 static bool s_LyricAskOpen = false;
 static int64_t s_LyricAskOpenTime = 0; // 弹窗出现的时刻，用来算 3.5 秒自动收
@@ -155,6 +156,100 @@ static bool s_CoverTexValid = false;
 // 圆形封面：把同一张封面按圆周裁掉 alpha，专供折叠态的小转盘用
 static IGraphics::CTextureHandle s_CoverCircleTex;
 static bool s_CoverCircleValid = false;
+// 呼吸光晕：内边界是胶囊本身（圆角 R），向外扩 M 的一圈柔边环。
+// 九宫格贴图没法同时表达「固定的内圆角 + 可变的厚度」——角块是整块等比缩放的，
+// 范围一小，环的内圆角半径也跟着缩，一旦小于胶囊自己的圆角，整圈圆角就躲到胶囊
+// 底下被盖住，只剩四条直边露在外面，看着就是一块矩形。所以改成按当前范围现烘。
+static IGraphics::CTextureHandle s_IslandGlowTex;
+static int s_IslandGlowKey = -1;      // 已经烘好的范围（0..100），-1 = 还没烘
+static int s_IslandGlowCorner = 0;    // 角块边长（texel）
+static int s_IslandGlowCornerUI = 0;  // 角块边长（UI px），绘制时角块的尺寸
+static int s_IslandGlowMid = 0;       // 直边那一段的长度（texel）
+static int s_IslandGlowSize = 0;      // 整张贴图的边长（texel）
+
+// 按当前范围烘一张九宫格：alpha 只跟「到胶囊边界的距离 d」有关。
+// 14 层是叠合的（1-Π(1-a)），不是把 a 相加——直接相加里圈会亮三成，看着是一道硬亮边。
+static void BakeIslandGlow(IGraphics *pGfx, float RangeScale, int Key)
+{
+	const int SPP = 4;                     // 每个 UI px 用几个 texel
+	const float R = 23.0f;                 // 内边界圆角半径，和胶囊一致
+	const float M = 18.0f * RangeScale;    // 往外扩多少（就是滑条调的「范围」）
+	const int Corner = (int)((R + M) * SPP + 0.5f);
+	const int Mid = 8 * SPP;               // 直边只烘一小截，画的时候拉伸
+	const int Size = Corner * 2 + Mid;
+
+	float aLayer[14];
+	for(int i = 0; i < 14; i++)
+	{
+		const float T = (float)i / 13.0f;
+		aLayer[i] = 0.075f * (1.0f - T) * (1.0f - T) * 1.2f;
+	}
+
+	CImageInfo Image;
+	Image.m_Width = Size;
+	Image.m_Height = Size;
+	Image.m_Format = CImageInfo::FORMAT_RGBA;
+	Image.Allocate();
+	uint8_t *pData = Image.m_pData;
+	mem_zero(pData, (size_t)Size * Size * 4);
+
+	const float Cmax = R + M;              // 角块在 UI 里的边长
+	for(int y = 0; y < Size; y++)
+		for(int x = 0; x < Size; x++)
+		{
+			const bool Left = x < Corner, Right = x >= Corner + Mid;
+			const bool TopSide = y < Corner, BottomSide = y >= Corner + Mid;
+			float d;
+			if((Left || Right) && (TopSide || BottomSide))
+			{
+				// 角块：取到「圆弧中心」的距离再减内半径，外沿正好落在 d=M
+				const float ux = (Left ? (float)x : (float)(Size - 1 - x)) / SPP;
+				const float uy = (TopSide ? (float)y : (float)(Size - 1 - y)) / SPP;
+				const float dx = Cmax - ux, dy = Cmax - uy;
+				d = sqrtf(dx * dx + dy * dy) - R;
+			}
+			else if(Left || Right)
+			{
+				const float ux = (Left ? (float)x : (float)(Size - 1 - x)) / SPP;
+				d = M - ux;
+			}
+			else if(TopSide || BottomSide)
+			{
+				const float uy = (TopSide ? (float)y : (float)(Size - 1 - y)) / SPP;
+				d = M - uy;
+			}
+			else
+				d = 0.0f;   // 中间整片：贴着胶囊，画在最里面
+
+			// 胶囊里面（d<=0）就是最亮的那一层，不能当 0 处理，否则中间整片是透明的
+			if(d < 0.0f)
+				d = 0.0f;
+			float Keep = 1.0f;
+			{
+				for(int i = 0; i < 14; i++)
+				{
+					const float Spread = M * (2.5f + 0.62f * i) / 10.56f;
+					if(d <= Spread)
+						Keep *= (1.0f - aLayer[i]);
+				}
+			}
+
+			uint8_t *p = pData + ((size_t)y * Size + x) * 4;
+			p[0] = 255;
+			p[1] = 255;
+			p[2] = 255;
+			p[3] = (uint8_t)(std::clamp(1.0f - Keep, 0.0f, 1.0f) * 255.0f + 0.5f);
+		}
+
+	if(s_IslandGlowTex.IsValid())
+		pGfx->UnloadTexture(&s_IslandGlowTex);
+	s_IslandGlowTex = pGfx->LoadTextureRawMove(Image, 0);
+	s_IslandGlowKey = Key;
+	s_IslandGlowCorner = Corner;
+	s_IslandGlowCornerUI = (int)(Cmax + 0.5f);
+	s_IslandGlowMid = Mid;
+	s_IslandGlowSize = Size;
+}
 static float s_CoverAngle = 0.0f; // 当前旋转角（弧度）
 static char s_aCoverSong[256] = "";
 static int64_t s_SongDurationMs = 0;
@@ -1717,9 +1812,12 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 	}
 }
 
+
 // ---- 按 H 弹出的网易云迷你播放器（鼠标可点按钮控制播放）----
 static bool s_MusicPlayerOpen = false;
 static bool s_HWasDown = false;
+
+
 
 // 用 Windows 媒体键控制网易云（实测 keybd_event 有效，WM_APPCOMMAND 无效）
 // Vk: VK_MEDIA_NEXT_TRACK=0xB0 PREV=0xB1 PLAY_PAUSE=0xB3
@@ -1744,6 +1842,59 @@ vec2 CMusicIsland::IslandMousePos(float Width, float Height)
 
 // 抗锯齿胶囊底图（定义在文件后面，先声明）
 static void DrawCapsuleAA(IGraphics *pGfx, float x, float y, float w, float h, const ColorRGBA &Color);
+
+// ---- 光斑辉光（Bloom 的轻量替代）----
+// 真正的 Bloom 要把画面渲进离屏 FBO 再做模糊，代价是一整次全屏读写 + 一条可切换的质量档位。
+// 这里只做「元素级辉光」：一张 128x128 的径向衰减贴图，alpha=(1-d)^2，中心 1、边缘 0，
+// 用加法叠在深色底上，一个 quad 就完事，不碰渲染管线，也不会影响其他 UI。
+// 只往深色底（卡片、封面周围）上叠；叠在亮背景或白字上会过曝。
+static IGraphics::CTextureHandle s_GlowSoftTex;
+static bool s_GlowSoftTried = false;
+
+static void EnsureGlowSoft(IGraphics *pGfx)
+{
+	if(s_GlowSoftTried)
+		return;
+	s_GlowSoftTried = true;
+	const int N = 128;
+	CImageInfo Image;
+	Image.m_Width = N;
+	Image.m_Height = N;
+	Image.m_Format = CImageInfo::FORMAT_RGBA;
+	Image.Allocate();
+	uint8_t *pData = Image.m_pData;
+	for(int y = 0; y < N; y++)
+		for(int x = 0; x < N; x++)
+		{
+			const float dx = (x + 0.5f) / N * 2.0f - 1.0f;
+			const float dy = (y + 0.5f) / N * 2.0f - 1.0f;
+			const float d = sqrtf(dx * dx + dy * dy);
+			const float a = std::clamp(1.0f - d, 0.0f, 1.0f);
+			uint8_t *p = pData + ((size_t)y * N + x) * 4;
+			p[0] = 255;
+			p[1] = 255;
+			p[2] = 255;
+			p[3] = (uint8_t)(a * a * 255.0f + 0.5f);
+		}
+	s_GlowSoftTex = pGfx->LoadTextureRawMove(Image, 0);
+}
+
+static void DrawSoftGlow(IGraphics *pGfx, const ColorRGBA &Color, float x, float y, float w, float h)
+{
+	EnsureGlowSoft(pGfx);
+	if(!s_GlowSoftTex.IsValid())
+		return;
+	pGfx->WrapClamp();
+	pGfx->TextureSet(s_GlowSoftTex);
+	pGfx->BlendAdditive();
+	pGfx->QuadsBegin();
+	pGfx->SetColor(Color.r, Color.g, Color.b, Color.a);
+	const IGraphics::CQuadItem Quad(x, y, w, h);
+	pGfx->QuadsDrawTL(&Quad, 1);
+	pGfx->QuadsEnd();
+	pGfx->BlendNormal();
+	pGfx->WrapNormal();
+}
 
 // 画一个圆形图标按钮，返回是否被点击。bAccent=播放键用网易云红高亮
 // 画一个圆形图标按钮，返回是否被点击。
@@ -1792,7 +1943,8 @@ bool CMusicIsland::DrawMusicButton(float Width, float Height, float X, float Y, 
 	const float IconSize = H * 0.55f;
 	const float Tw = TextRender()->TextWidth(IconSize, pIcon, -1, -1.0f);
 	TextRender()->TextColor(1.0f, 1.0f, 1.0f, (0.94f + 0.06f * Hov) * Alpha);
-	TextRender()->Text(X + (W - Tw) / 2.0f + IcoDx, Y + (H - IconSize) / 2.0f - 1.0f + IcoDy, IconSize, pIcon, -1.0f);
+	// 原来这里是 -1.0：字形按字体 baseline 排，图标整体看着偏上；+0.6 又偏下了一点，取 0.0
+	TextRender()->Text(X + (W - Tw) / 2.0f + IcoDx, Y + (H - IconSize) / 2.0f + IcoDy, IconSize, pIcon, -1.0f);
 	TextRender()->SetFontPreset(EFontPreset::DEFAULT_FONT);
 	return Hovered && Clicked;
 }
@@ -1842,6 +1994,7 @@ static std::string SanitizeSwapName(const char *pName)
 	}
 	return Out;
 }
+
 
 void MusicIslandNotifySwap(const char *pFromName, int Seconds)
 {
@@ -2010,6 +2163,9 @@ static const int MAX_CAPSULE_CACHE = 8;
 static IGraphics::CTextureHandle s_aCapsuleTex[MAX_CAPSULE_CACHE];
 static int s_aCapsuleW[MAX_CAPSULE_CACHE];
 static int s_aCapsuleH[MAX_CAPSULE_CACHE];
+// 贴图底色：quad.frag 是 TexColor * QuadColor，底色 0 的话不管传什么颜色都画成黑。
+// 纯黑的胶囊（岛体、深色底）保持 0，渲染结果和以前逐像素一致；有色的一律用白底。
+static bool s_aCapsuleWhite[MAX_CAPSULE_CACHE];
 static int s_CapsuleNextSlot = 0;
 
 static void DrawCapsuleAA(IGraphics *pGfx, float x, float y, float w, float h, const ColorRGBA &Color)
@@ -2034,11 +2190,14 @@ static void DrawCapsuleAA(IGraphics *pGfx, float x, float y, float w, float h, c
 		return;
 	}
 
+	// 颜色不是纯黑就必须用白底贴图，否则 FragClr = TexColor*QuadColor 会把颜色乘成黑
+	const bool WhiteTex = Color.r > 0.02f || Color.g > 0.02f || Color.b > 0.02f;
+
 	// 按尺寸找缓存槽（按钮 16px 和胶囊 232x55 会同时用到，不能来回重建）
 	int Found = -1;
 	for(int i = 0; i < MAX_CAPSULE_CACHE; i++)
 	{
-		if(s_aCapsuleTex[i].IsValid() && s_aCapsuleW[i] == TexW && s_aCapsuleH[i] == TexH)
+		if(s_aCapsuleTex[i].IsValid() && s_aCapsuleW[i] == TexW && s_aCapsuleH[i] == TexH && s_aCapsuleWhite[i] == WhiteTex)
 		{
 			Found = i;
 			break;
@@ -2083,15 +2242,17 @@ static void DrawCapsuleAA(IGraphics *pGfx, float x, float y, float w, float h, c
 				// 羽化宽度固定 1 个真实像素：边缘正好是屏幕上 1px 的过渡
 				const float a = std::clamp(0.5f - d, 0.0f, 1.0f);
 				const int i = (py * TexW + px) * 4;
-				pData[i + 0] = 0;
-				pData[i + 1] = 0;
-				pData[i + 2] = 0;
+				const uint8_t Base = WhiteTex ? 255 : 0;
+				pData[i + 0] = Base;
+				pData[i + 1] = Base;
+				pData[i + 2] = Base;
 				pData[i + 3] = (uint8_t)(a * 255.0f + 0.5f);
 			}
 		}
 		s_aCapsuleTex[Found] = pGfx->LoadTextureRawMove(Img, 0);
 		s_aCapsuleW[Found] = TexW;
 		s_aCapsuleH[Found] = TexH;
+		s_aCapsuleWhite[Found] = WhiteTex;
 	}
 
 	if(!s_aCapsuleTex[Found].IsValid())
@@ -3018,36 +3179,99 @@ void CMusicIsland::Render(float Width, float Height)
 	// 呼吸灯：岛外围一圈随节奏明暗的光晕（2.6 秒一次呼吸）
 	// 用很多层很薄、很淡的胶囊叠出连续的渐变，而不是几层明显的环
 	// 开关和颜色都在「其他 → 灵动岛」里改（cl_island_glow / cl_island_glow_color）
-	if(g_Config.m_ClIslandGlow && bHasSongNow)
+	// 点「重启」会先结束网易云进程再带调试端口拉起，中间这几秒系统媒体会话断掉、歌名为空。
+	// 原来一没歌名就整块不画，看着就是「点完重启辉光没了」。这里给一段宽限，末端 3 秒淡出。
+	static double s_GlowHoldUntil = 0.0;
+	// 只有「正在重启网易云」才给长宽限；直接退出音乐软件的话不许赖着不走
+	if(bHasSongNow)
+		s_GlowHoldUntil = IslandNowSec() + 3.0;
+	if(MusicCdpIsRestarting())
+		s_GlowHoldUntil = IslandNowSec() + 25.0;
+	const float GlowHoldA = bHasSongNow ? 1.0f : std::clamp((float)((s_GlowHoldUntil - IslandNowSec()) / 3.0), 0.0f, 1.0f);
+	if(g_Config.m_ClIslandGlow && (bHasSongNow || GlowHoldA > 0.0f))
 	{
 		const ColorRGBA GlowBase = color_cast<ColorRGBA>(ColorHSLA(g_Config.m_ClIslandGlowColor, false));
 		const float BreathTime = (float)((double)time_get() / (double)time_freq());
 		const float BreathSpeed = 2.0f * 3.14159265f / 2.6f;
-		// 层数固定 14，厚薄由「呼吸灯强度」滑条控制（0 最暗，100 最亮最宽）。
-		// 层数不跟着滑条变，否则滑到最大时又变成每帧几十个半透明面片的填充率黑洞。
-		// 20 层降到 14 层：叠出来的渐变在视觉上看不出差别，填充率降三成。
-		const int GlowSteps = 14;
-		const float Strength = (float)g_Config.m_ClIslandGlowStrength / 100.0f;
-		const float LayerScale = Strength * 2.0f;
-		const float SpreadScale = 0.55f + 1.15f * Strength;
-		for(int i = GlowSteps - 1; i >= 0; i--)
+		// 滑条控制的是「范围」：整圈光晕往外扩多少，亮度曲线不动。
+		// 所以拉小不会变暗、拉大也不会变亮，只是厚度变。
+		const float RangeScale = std::clamp((float)g_Config.m_ClIslandGlowStrength / 100.0f, 0.0f, 1.0f);
+		// 呼吸只叠在亮度上。14 层是一层盖一层叠上去的，合成 alpha 是 1-Π(1-a)，
+		// 不是把 a 相加——直接乘系数会让里圈偏亮三成（0.727 对 0.535），
+		// 看着就是一道「内深外浅」的硬亮边。这里按里圈（d=0）反算真正的叠合比。
+		const float Breath = 0.5f + 0.5f * sinf(BreathTime * BreathSpeed + 1.2f);
+		const float Phase = (0.020f + 0.055f * Breath) / 0.075f;
+		float KeepNow = 1.0f, KeepFull = 1.0f;
+		for(int i = 0; i < 14; i++)
 		{
-			const float T = (float)i / (float)(GlowSteps - 1); // 0 贴着岛，1 最外层
-			// 光晕从岛外 2.5px 才开始，不压在岛轮廓上：
-			// 贴着轮廓画的话，明暗变化会读成「岛本身在呼吸」，而且那几层正好最亮。
-			const float Spread = (2.5f + i * 0.62f) * SpreadScale;
-			// 相位按层错开一点（共约 0.17 个周期），让 20 层不是整齐地一起变：
-			// 每帧都有几层在变化，把 8-bit alpha 的台阶摊平，呼吸才顺。
-			const float BreathI = 0.5f + 0.5f * sinf(BreathTime * BreathSpeed + 1.2f + (float)i * 0.028f);
-			// 幅度做大：单层 alpha 落在 0.02~0.08 区间（约 5~20/255），
-			// 整个呼吸周期跨十几级灰度，而不是原来那种三四级、十几帧才跳一下。
-			const float LayerA = (0.020f + 0.055f * BreathI) * (1.0f - T) * (1.0f - T) * LayerScale;
-			// 用普通过圆角矩形画：DrawCapsuleAA 每次新尺寸都要 CPU 生成一张贴图，
-			// 20 层 20 个尺寸会把缓存打穿、每帧重建 20 张纹理，帧率直接掉到 60
-			Graphics()->DrawRect(Left - Spread, Top - Spread, IslandW + Spread * 2.0f, IslandH + Spread * 2.0f, ColorRGBA(GlowBase.r, GlowBase.g, GlowBase.b, LayerA), IGraphics::CORNER_ALL, (IslandH + Spread * 2.0f) / 2.0f);
+			const float Ti = (float)i / 13.0f;
+			const float LayerMax = 0.075f * (1.0f - Ti) * (1.0f - Ti) * 1.2f;
+			KeepFull *= (1.0f - LayerMax);
+			KeepNow *= (1.0f - LayerMax * Phase);
+		}
+		const float GlowA = (1.0f - KeepNow) / (1.0f - KeepFull);
+
+		// 开播放器那 0.35 秒里岛会先变宽变高，光晕这时候不该抢戏：等变换基本做完再淡进来
+		const float GlowFade = bHasSongNow ? std::clamp((S - 0.82f) / 0.18f, 0.0f, 1.0f) : 1.0f;
+		// 烘贴图时按「岛高 46、内圆角 R=23」做的。岛矮的时候（折叠信息条 17、只带歌名 30）
+		// 如果还按 46 的尺寸画，环的内圆角 23 会比胶囊自己的圆角大一圈，光晕看着忽胖忽瘦。
+		// 按岛高等比缩放角块，内圆角就恒等于 IslandH/2，任何高度下都贴着胶囊
+		const float kScale = IslandH / 46.0f;
+		if(RangeScale >= 0.12f)
+		{
+			const int Key = (int)(RangeScale * 100.0f + 0.5f);
+			if(Key != s_IslandGlowKey || !s_IslandGlowTex.IsValid())
+				BakeIslandGlow(Graphics(), (float)Key / 100.0f, Key);
+
+			if(s_IslandGlowTex.IsValid())
+			{
+				const float Margin = 18.0f * RangeScale * kScale;
+				const float GlowX = Left - Margin;
+				const float GlowY = Top - Margin;
+				const float GlowW = IslandW + Margin * 2.0f;
+				const float GlowH = IslandH + Margin * 2.0f;
+				// 角块固定画成烘好时的大小（R+M），中段拉长——这样环的内圆角半径
+				// 永远等于胶囊自己的 23，范围再小也不会缩进胶囊里面去
+				float IC = (float)s_IslandGlowCornerUI * kScale;
+				const float HalfMin = std::min(GlowW, GlowH) * 0.5f;
+				if(IC > HalfMin)
+					IC = HalfMin;
+
+				const float N = (float)s_IslandGlowSize;
+				const float T = 0.5f / N;   // UV 向内缩半个 texel，避免切片边界露细缝
+				const float B[4] = {0.0f, (float)s_IslandGlowCorner, (float)(s_IslandGlowCorner + s_IslandGlowMid), N};
+				float auLo[3], auHi[3];
+				for(int k = 0; k < 3; k++)
+				{
+					auLo[k] = B[k] / N + T;
+					auHi[k] = B[k + 1] / N - T;
+				}
+				const float ax[4] = {GlowX, GlowX + IC, GlowX + GlowW - IC, GlowX + GlowW};
+				const float ay[4] = {GlowY, GlowY + IC, GlowY + GlowH - IC, GlowY + GlowH};
+
+				Graphics()->WrapClamp();
+				Graphics()->TextureSet(s_IslandGlowTex);
+				Graphics()->BlendNormal();
+				Graphics()->QuadsBegin();
+				Graphics()->SetColor(GlowBase.r, GlowBase.g, GlowBase.b, GlowA * GlowFade * GlowHoldA);
+				// 依次拼 9 块：每次只换 UV 和四个角点，顶点追加到同一个缓冲，
+				// 真正提交在 QuadsEnd() -> FlushVertices()，所以这里仍然只有一条 draw
+				for(int iy = 0; iy < 3; iy++)
+					for(int ix = 0; ix < 3; ix++)
+					{
+						Graphics()->QuadsSetSubsetFree(auLo[ix], auLo[iy], auHi[ix], auLo[iy], auLo[ix], auHi[iy], auHi[ix], auHi[iy]);
+						const IGraphics::CFreeformItem Item(ax[ix], ay[iy], ax[ix + 1], ay[iy], ax[ix], ay[iy + 1], ax[ix + 1], ay[iy + 1]);
+						Graphics()->QuadsDrawFreeform(&Item, 1);
+					}
+				Graphics()->QuadsEnd();
+				Graphics()->WrapNormal();
+			}
 		}
 	}
-	DrawCapsuleAA(Graphics(), Left, Top, IslandW, IslandH, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f + 0.06f * E));
+	// 这圈高光不能用 DrawCapsuleAA：它生成的贴图 RGB 是 0，而 quad.frag 是 TexColor*QuadColor，
+	// 白描边会被画成半透明黑，在亮起来的光晕上压出一条暗线（范围越大越明显）。
+	// DrawRect 走白色贴图，颜色是真的。
+	Graphics()->DrawRect(Left, Top, IslandW, IslandH, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f + 0.06f * E), IGraphics::CORNER_ALL, IslandH / 2.0f);
 	DrawCapsuleAA(Graphics(), Left + 1.0f, Top + 1.0f, IslandW - 2.0f, IslandH - 2.0f, ColorRGBA(0.0f, 0.0f, 0.0f, Alpha));
 
 	if(E < 0.99f)
@@ -3178,10 +3402,11 @@ void CMusicIsland::Render(float Width, float Height)
 		}
 	}
 
-	if(E > 0.25f)
+	if(E > 0.74f)
 	{
-		// 内容透明度：背景展开到一半后才渐显，封面/歌名/按钮一起出现
-		const float ContentA = std::clamp((E - 0.25f) / 0.6f, 0.0f, 1.0f);
+		// 内容的出现窗口收窄到 E 0.75~0.95：展开时先等胶囊长到接近全尺寸、内容再出来；
+		// 收起时内容在头 1/4 段里先撤干净，剩下的只有空框收回，不会出现「框收完了进度条还挂在外面」
+		const float ContentA = std::clamp((E - 0.75f) / 0.20f, 0.0f, 1.0f);
 
 		// 左侧专辑封面：同样是圆形（和折叠态那张转盘同一份纹理），播放时一起转
 		// 左边距 9 而不是 12：右侧时间/胶囊那一行落在胶囊圆弧里，弧线本身往里收，
@@ -3189,6 +3414,9 @@ void CMusicIsland::Render(float Width, float Height)
 		const float CoverS = 32.0f * E;
 		const float CoverX = Left + 8.0f;
 		const float CoverY = Top + (IslandH - CoverS) / 2.0f;
+		// 封面外圈一层很淡的白色光斑：让封面像「浮」在卡片上，比加阴影更接近 iOS 观感
+		DrawSoftGlow(Graphics(), ColorRGBA(1.0f, 1.0f, 1.0f, 0.13f * ContentA),
+			CoverX - CoverS * 0.45f, CoverY - CoverS * 0.45f, CoverS * 1.9f, CoverS * 1.9f);
 		if(s_CoverCircleValid)
 		{
 			// 纹理图必须用 Quads 绘制，DrawRect 是纯色 UI 矩形会画成白块
@@ -3325,7 +3553,7 @@ void CMusicIsland::Render(float Width, float Height)
 			}
 		};
 
-		FitText(aTitleBuf, sizeof(aTitleBuf), TitleSize, TitleMaxW, 4.0f);
+			FitText(aTitleBuf, sizeof(aTitleBuf), TitleSize, TitleMaxW, 4.0f);
 		const float TitleW = TextRender()->TextWidth(TitleSize, aTitleBuf, -1, -1.0f);
 		TextRender()->TextColor(1.0f, 1.0f, 1.0f, ContentA);
 		TextRender()->Text(TitleCX - TitleW / 2.0f, Top + 4.5f, TitleSize, aTitleBuf, -1.0f);
@@ -3424,6 +3652,9 @@ void CMusicIsland::Render(float Width, float Height)
 				const bool Hovered = Mouse.x >= X && Mouse.x <= X + PillW && Mouse.y >= PillY && Mouse.y <= PillY + PillH;
 				if(bActive)
 				{
+					// 选中的那颗垫一层品牌色光斑：一眼能看出当前生效的是谁；未选中的不发光
+					const ColorRGBA PillGlow = bIsQQ ? ColorRGBA(0.98f, 0.82f, 0.30f, 0.30f * ContentA) : ColorRGBA(0.95f, 0.30f, 0.32f, 0.30f * ContentA);
+					DrawSoftGlow(Graphics(), PillGlow, X - PillW * 0.45f, PillY - PillH * 0.9f, PillW * 1.9f, PillH * 2.8f);
 					DrawCapsuleAA(Graphics(), X, PillY, PillW, PillH, ColorRGBA(0.09f, 0.09f, 0.10f, ContentA));
 				}
 				else
@@ -3455,7 +3686,8 @@ void CMusicIsland::Render(float Width, float Height)
 		}
 		const float BW = 14.0f * E;
 		const float BH = 14.0f * E;
-		const float BY = Top + IslandH - BH - 9.0f;
+		// 9 -> 11：原来三个按钮的底边被底部进度条压住（圆的底弧切掉一块），整体上提 2 个单位
+		const float BY = Top + IslandH - BH - 11.0f;
 		// 三个按钮以胶囊正中为轴左右对称，播放键落在正中，看着才是「居中」
 		const float BtnPrevX = CenterX - 56.0f;
 		const float BtnPlayX = CenterX - BW / 2.0f;
@@ -3465,6 +3697,10 @@ void CMusicIsland::Render(float Width, float Height)
 		// 空格请求先取走，避免同一帧内被清两次
 		const bool bSpaceToggle = s_bSpaceToggle;
 		s_bSpaceToggle = false;
+		// 播放中给中间那颗键垫一层红光：暂停时收掉，不整块 UI 都在发光
+		if(s_IsPlaying)
+			DrawSoftGlow(Graphics(), ColorRGBA(0.85f, 0.22f, 0.26f, 0.32f * ContentA),
+				BtnPlayX - BW * 0.55f, BY - BH * 0.55f, BW * 2.1f, BH * 2.1f);
 #if defined(CONF_FAMILY_WINDOWS)
 		// 选了网易时，直接用 CDP 点网易云自己的按钮 —— 系统媒体键是全局广播，
 		// Windows 会把它投给「当前活跃」的媒体会话（常常是同样开着的 QQ 音乐），
@@ -3544,13 +3780,65 @@ void CMusicIsland::Render(float Width, float Height)
 
 	// 歌词：有 QRC 就画「逐字已唱/未唱」，否则退回整行。
 	// 「词」总开关关掉时整块都不画（底部那行也一起走 m_ClIslandLyric）。
-	if(g_Config.m_ClIslandLyric)
+	// 退出音乐软件后标题为空，缓存里的歌词不该继续留在屏幕底部：
+	// 跟着「还有没有歌」一起收，最多多留 2 秒（s_bSongTarget 的防抖）
+	// 过场用的状态：这一帧画没画歌词、最后一行画的是什么，供「收线」动画复用
+	static char s_aLyricKeep[256] = "";
+	static float s_LyricKeepSize = 8.0f;
+	static float s_LyricKeepY = 0.0f;
+	static ColorRGBA s_LyricKeepColor = ColorRGBA(1.0f, 0.86f, 0.42f, 1.0f);
+	static double s_LyricKeepAt = 0.0;
+	static bool s_bLyricDrew = false;
+	const bool bLyricDrewPrev = s_bLyricDrew;
+	s_bLyricDrew = false;
+
+	if(g_Config.m_ClIslandLyric && (bHasSongNow || s_bSongTarget || MusicCdpIsRestarting()))
 	{
+		// 记下这一帧真正画出来的那一行：关词、歌停、退软件时拿它做反向收线
+		auto NoteLyricLine = [&](const char *pText, float Size, float Y, const ColorRGBA &Col) {
+			if(!pText || !pText[0])
+				return;
+			s_bLyricDrew = true;
+			s_LyricKeepAt = IslandNowSec();
+			str_copy(s_aLyricKeep, pText, sizeof(s_aLyricKeep));
+			s_LyricKeepSize = Size;
+			s_LyricKeepY = Y;
+			s_LyricKeepColor = Col;
+		};
 		const float LyricFontSize = 7.0f;
 		const float LyricY = Height - 12.0f;
 		const SQrcLine *pQrcLine = nullptr;
 		// 手动微调也要作用到逐字渲染上，否则调了等于没调
 		const int64_t LyricPosMs = PosMs + g_Config.m_ClIslandLyricOffsetMs;
+		// ---- 歌词「开电视」过场：以行为中轴，宽度从中间向两侧展开 ----
+		// 换句、换歌、刚开词都算一次「开机」：0.26 秒内从一条竖线摊到全宽，用剪裁实现，不重排文字
+		auto TvReveal = [&](const char *pKey) -> float {
+			// 只在「整块歌词刚出现」时开机：开词、换歌、重新回到有词状态。
+			// 逐句切换不做这个过场（字句之间本来就有一层淡入），只有开关词和消失才有收放
+			static double s_TvStart = 0.0;
+			static bool s_bSeen = false;
+			(void)pKey;
+			if(!bLyricDrewPrev)
+				s_TvStart = IslandNowSec();
+			s_bSeen = true;
+			const double Dur = 0.34;
+			const double El = IslandNowSec() - s_TvStart;
+			if(El >= Dur)
+				return 1.0f;
+			const float T = (float)(El / Dur);
+			return T * T * (3.0f - 2.0f * T);
+		};
+		auto TvClipOn = [&](float CenterX, float Y, float FullW, float H, float R) -> bool {
+			if(R >= 0.999f || FullW <= 0.0f)
+				return false;
+			const float Need = std::max(1.0f, FullW * R);
+			const float XScale = Graphics()->ScreenWidth() / Width;
+			const float YScale = Graphics()->ScreenHeight() / Height;
+			Graphics()->ClipEnable((int)std::round((CenterX - Need / 2.0f) * XScale), (int)std::round((Y - 1.0f) * YScale),
+				(int)std::max(1.0f, std::round(Need * XScale)), (int)std::max(1.0f, std::round((H + 2.0f) * YScale)));
+			return true;
+		};
+
 		if(g_Config.m_ClIslandLyric && !s_vQrcLines.empty())
 		{
 			for(const SQrcLine &Line : s_vQrcLines)
@@ -3598,7 +3886,15 @@ void CMusicIsland::Render(float Width, float Height)
 			}
 			const float FullW = TextRender()->TextWidth(LyricFontSize, Text.c_str(), -1, -1.0f);
 			const float X = Width / 2.0f - FullW / 2.0f;
+			// 逐字那一支也垫一层，三支歌词都统一有光
+			const float TvR1 = TvReveal(Text.c_str());
+			const bool bTvClip1 = TvClipOn(Width / 2.0f, LyricY, FullW, LyricFontSize + 2.0f, TvR1);
+			DrawSoftGlow(Graphics(), ColorRGBA(1.00f, 0.80f, 0.34f, 0.15f),
+				Width / 2.0f - FullW * 0.62f, LyricY + LyricFontSize * 0.12f - LyricFontSize * 1.05f, FullW * 1.24f, LyricFontSize * 2.1f);
 			LyricDrawSoft(TextRender(), vChars, vStart, vDur, X, LyricY, LyricFontSize, (double)LyricPosMs);
+			if(bTvClip1)
+				Graphics()->ClipDisable();
+			NoteLyricLine(Text.c_str(), LyricFontSize, LyricY, ColorRGBA(1.00f, 0.86f, 0.42f, 1.0f));
 		}
 		else if(!s_bUseQQSource && CdpOk && Cdp.m_aCurLine[0])
 		{
@@ -3609,6 +3905,13 @@ void CMusicIsland::Render(float Width, float Height)
 			const float YBigL = Height - 17.0f;
 			const float YSmallL = Height - 8.0f;
 			const float WL = TextRender()->TextWidth(BigSizeL, Cdp.m_aCurLine, -1, -1.0f);
+			// 当前句后面那层淡金光晕：和 LRC 那一支保持一致。
+			// 以前只有「有 LRC」那一支画了这层光，没搜到 LRC、退回网易云高亮句时就没有，
+			// 看着就像「重启之后辉光没了」——其实是换了一条绘制分支。
+			const float TvR2 = TvReveal(Cdp.m_aCurLine);
+			const bool bTvClip2 = TvClipOn(Width / 2.0f, YBigL, WL, (YSmallL + SmallSizeL) - YBigL + 2.0f, TvR2);
+			DrawSoftGlow(Graphics(), ColorRGBA(1.00f, 0.80f, 0.34f, 0.15f),
+				Width / 2.0f - WL * 0.62f, YBigL + BigSizeL * 0.12f - BigSizeL * 1.05f, WL * 1.24f, BigSizeL * 2.1f);
 			TextRender()->TextColor(1.00f, 0.86f, 0.42f, 1.0f);
 			TextRender()->Text(Width / 2.0f - WL / 2.0f, YBigL, BigSizeL, Cdp.m_aCurLine, -1.0f);
 			if(Cdp.m_aNextLine[0])
@@ -3617,6 +3920,9 @@ void CMusicIsland::Render(float Width, float Height)
 				TextRender()->TextColor(0.88f, 0.74f, 1.0f, 0.55f);
 				TextRender()->Text(Width / 2.0f - WL2 / 2.0f, YSmallL, SmallSizeL, Cdp.m_aNextLine, -1.0f);
 			}
+			if(bTvClip2)
+				Graphics()->ClipDisable();
+			NoteLyricLine(Cdp.m_aCurLine, BigSizeL, YBigL, ColorRGBA(1.00f, 0.86f, 0.42f, 1.0f));
 		}
 		else if(!s_vLyricLines.empty())
 		{
@@ -3679,7 +3985,12 @@ void CMusicIsland::Render(float Width, float Height)
 					}
 					const float FullW = TextRender()->TextWidth(LyricFontSize, pCur->m_aText, -1, -1.0f);
 					const float X = Width / 2.0f - FullW / 2.0f;
+					const float TvR3 = TvReveal(pCur->m_aText);
+					const bool bTvClip3 = TvClipOn(Width / 2.0f, LyricY, FullW, LyricFontSize + 2.0f, TvR3);
 					LyricDrawSoft(TextRender(), vChars, vStart, vDur, X, LyricY, LyricFontSize, (double)Now);
+					if(bTvClip3)
+						Graphics()->ClipDisable();
+					NoteLyricLine(pCur->m_aText, LyricFontSize, LyricY, ColorRGBA(1.00f, 0.86f, 0.42f, 1.0f));
 				}
 			}
 			else
@@ -3711,6 +4022,10 @@ void CMusicIsland::Render(float Width, float Height)
 				const float YBig = Height - 17.0f;
 				const float YSmall = Height - 8.0f;
 				const float Shift = 15.0f;
+				// 这一支的过场钥匙用「当前句文本」：换句才重新开机，两句同时在场时宽度同步展开
+				const float TvR = TvReveal(CurIdx >= 0 && CurIdx < (int)s_vLyricLines.size() ? s_vLyricLines[CurIdx].m_aText : "");
+				if(CurIdx >= 0 && CurIdx < (int)s_vLyricLines.size())
+					NoteLyricLine(s_vLyricLines[CurIdx].m_aText, BigSize, YBig, ColorRGBA(1.00f, 0.86f, 0.42f, 1.0f));
 				auto DrawLyricLine = [&](int Idx, float Y, float Size, float Alpha, bool bAccent) {
 					if(Idx < 0 || Idx >= (int)s_vLyricLines.size() || Alpha <= 0.01f)
 						return;
@@ -3718,8 +4033,14 @@ void CMusicIsland::Render(float Width, float Height)
 					if(!pText[0])
 						return;
 					const float W = TextRender()->TextWidth(Size, pText, -1, -1.0f);
+					const bool bTvClip = TvClipOn(Width / 2.0f, Y, W, Size + 2.0f, TvR);
 					if(bAccent)
 					{
+						// 当前句后面一层很淡的金色光晕：跟着这一行的 alpha 一起淡入淡出，切句时不会突然跳
+						const float LyricGlowA = 0.15f * Alpha * Alpha;
+						if(LyricGlowA > 0.015f)
+							DrawSoftGlow(Graphics(), ColorRGBA(1.00f, 0.80f, 0.34f, LyricGlowA),
+								Width / 2.0f - W * 0.62f, Y + Size * 0.12f - Size * 1.05f, W * 1.24f, Size * 2.1f);
 						TextRender()->TextColor(1.00f, 0.86f, 0.42f, Alpha);
 						for(float Dx = -0.07f; Dx <= 0.07f + 0.001f; Dx += 0.07f)
 							TextRender()->Text(Width / 2.0f - W / 2.0f + Dx, Y, Size, pText, -1.0f);
@@ -3729,6 +4050,8 @@ void CMusicIsland::Render(float Width, float Height)
 						TextRender()->TextColor(0.88f, 0.74f, 1.0f, Alpha);
 						TextRender()->Text(Width / 2.0f - W / 2.0f, Y, Size, pText, -1.0f);
 					}
+					if(bTvClip)
+						Graphics()->ClipDisable();
 				};
 
 				if(TransP <= 0.0)
@@ -3751,10 +4074,42 @@ void CMusicIsland::Render(float Width, float Height)
 		else if(apNowPlaying[0])
 		{
 			const float LyricW = TextRender()->TextWidth(LyricFontSize, apNowPlaying, -1, -1.0f);
+			const float TvR4 = TvReveal(apNowPlaying);
+			const bool bTvClip4 = TvClipOn(Width / 2.0f, LyricY, LyricW, LyricFontSize + 2.0f, TvR4);
 			TextRender()->TextColor(0.85f, 0.65f, 1.0f, 1.0f);
 			TextRender()->Text(Width / 2.0f - LyricW / 2.0f, LyricY, LyricFontSize, apNowPlaying, -1.0f);
+			if(bTvClip4)
+				Graphics()->ClipDisable();
+			NoteLyricLine(apNowPlaying, LyricFontSize, LyricY, ColorRGBA(0.85f, 0.65f, 1.0f, 1.0f));
 		}
 		TextRender()->TextColor(TextRender()->DefaultTextColor());
+	}
+
+	// 歌词「关机」：关词、歌停、退出音乐软件都走这条，可见宽度从两侧往中间收成一条线
+	if(!s_bLyricDrew && s_aLyricKeep[0] && s_LyricKeepAt > 0.0)
+	{
+		const double El = IslandNowSec() - s_LyricKeepAt;
+		const double Dur = 0.30;
+		if(El >= Dur)
+		{
+			s_aLyricKeep[0] = 0;
+			s_bLyricDrew = false;
+		}
+		else
+		{
+			const float T = (float)(El / Dur);
+			const float R = 1.0f - T * T * (3.0f - 2.0f * T);
+			const float W = TextRender()->TextWidth(s_LyricKeepSize, s_aLyricKeep, -1, -1.0f);
+			const float Need = std::max(1.0f, W * R);
+			const float XScale = Graphics()->ScreenWidth() / Width;
+			const float YScale = Graphics()->ScreenHeight() / Height;
+			Graphics()->ClipEnable((int)std::round((Width / 2.0f - Need / 2.0f) * XScale), (int)std::round((s_LyricKeepY - 1.0f) * YScale),
+				(int)std::max(1.0f, std::round(Need * XScale)), (int)std::max(1.0f, std::round((s_LyricKeepSize + 3.0f) * YScale)));
+			TextRender()->TextColor(s_LyricKeepColor.r, s_LyricKeepColor.g, s_LyricKeepColor.b, s_LyricKeepColor.a * R);
+			TextRender()->Text(Width / 2.0f - W / 2.0f, s_LyricKeepY, s_LyricKeepSize, s_aLyricKeep, -1.0f);
+			Graphics()->ClipDisable();
+			TextRender()->TextColor(TextRender()->DefaultTextColor());
+		}
 	}
 
 	// ---- 开词前的提示小窗：贴在岛左边，提示先校准再开词 ----
@@ -3817,6 +4172,7 @@ bool CMusicIsland::OnInput(const IInput::CEvent &Event)
 	}
 	return false;
 }
+
 
 void CMusicIsland::SetOpen(bool Open)
 {

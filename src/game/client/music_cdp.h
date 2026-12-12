@@ -42,6 +42,10 @@ bool MusicCdpGet(SMusicCdpState *pOut);
 // 不会修改网易云的任何文件或快捷方式，只是结束进程再拉起来。
 void MusicCdpEnsurePort();
 
+// 正在用带调试端口的方式重启网易云（后台线程还没跑完）。
+// 灵动岛用它决定「歌名短暂为空」时要不要继续保持展开/辉光。
+bool MusicCdpIsRestarting();
+
 // 诊断：最近一次连接/读取的状态描述（如 "cdp: 9222 未开"、"cdp: ok"）
 const char *MusicCdpDiag();
 

@@ -2,6 +2,8 @@
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 #include "menus.h"
 
+#include "ui_clay.h"
+
 #include <base/io.h>
 #include <base/str.h>
 
@@ -25,6 +27,22 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+
+// 粘土层统一放在 ui_clay.h，设置页与记分板共用；这里只保留调用别名
+static void DrawGlassPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	UiClayPanel(pGfx, Rect, Rounding);
+}
+
+static void DrawClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	UiClayButton(pGfx, Rect, Rounding, false);
+}
+
+static void DrawClayButtonStrong(IGraphics *pGfx, const CUIRect &Rect, float Rounding)
+{
+	UiClayButton(pGfx, Rect, Rounding, true);
+}
 
 // 绑定按钮上显示的键名：鼠标两个侧键用中文，其余用引擎自带的名字
 static void BindKeyLabel(char *pBuf, int BufSize, int Key)
@@ -176,18 +194,17 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_aTabButtons[i], i, &Tab, BUTTONFLAG_LEFT))
 				s_Tab = i;
 			const bool Selected = s_Tab == i;
-			if(Selected)
-			{
-				Tab.Draw(ColorRGBA(aTabColors[i].r, aTabColors[i].g, aTabColors[i].b, 0.22f), IGraphics::CORNER_ALL, 10.0f);
-				CUIRect Underline;
-				Underline = Tab;
-				Underline.HSplitBottom(3.0f, &Underline, nullptr);
-				Underline.HMargin(1.5f, &Underline);
-				Underline.Draw(ColorRGBA(aTabColors[i].r, aTabColors[i].g, aTabColors[i].b, 0.95f), IGraphics::CORNER_ALL, 2.0f);
-			}
+				if(Selected)
+				{
+					// 选中态是一颗实心彩块：底色压深 14% 保证白字可读，再叠强边光做厚度
+					// （原来的 0.22 半透明 + 底部 3px 下划线在大 tab 上像一块没上完色的平片）
+					Tab.Draw(ColorRGBA(aTabColors[i].r * 0.86f, aTabColors[i].g * 0.86f, aTabColors[i].b * 0.86f, 0.97f), IGraphics::CORNER_ALL, 10.0f);
+					DrawClayButtonStrong(Graphics(), Tab, 10.0f);
+				}
 			else
 			{
 				Tab.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.11f : 0.05f), IGraphics::CORNER_ALL, 10.0f);
+				DrawClayButton(Graphics(), Tab, 10.0f);
 			}
 			TextRender()->TextColor(Selected ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(Hovered ? 0.92f : 0.70f, Hovered ? 0.95f : 0.74f, 1.0f, 1.0f));
 			Ui()->DoLabel(&Tab, apTabNames[i], 15.0f, TEXTALIGN_MC);
@@ -237,13 +254,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		if(!s_ScrollRegion.AddRect(Card))
 			return;
 		// 描边：整块铺一层低透明主色，再用略小一圈的深色板盖出 1.5px 的边
-		Card.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 12.0f);
+		Card.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 		CUIRect Fill = Card;
 		Fill.Margin(1.5f, &Fill);
-		Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.40f), IGraphics::CORNER_ALL, 11.0f);
-		CUIRect Gloss = Fill;
-		Gloss.HSplitTop(12.0f, &Gloss, nullptr);
-		Gloss.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.045f), IGraphics::CORNER_T, 10.0f);
+		Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+		DrawGlassPanel(Graphics(), Fill, 14.5f);
 
 		Card.Margin(CARD_MARGIN, &Card);
 		CUIRect CardTitle;
@@ -269,10 +284,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		Panel.h = PanelHeight;
 		if(s_ScrollRegion.AddRect(Panel))
 		{
-			Panel.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 12.0f);
+			Panel.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 			CUIRect Fill = Panel;
 			Fill.Margin(1.5f, &Fill);
-			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.42f), IGraphics::CORNER_ALL, 11.0f);
+			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+			DrawGlassPanel(Graphics(), Fill, 15.0f);
 			Fill.Margin(12.0f, &Fill);
 			RenderContent(Fill);
 		}
@@ -1375,6 +1391,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_GiteeButton, 0, &GiteeRow, BUTTONFLAG_LEFT))
 				Client()->ViewLink("https://gitee.com/yangwxk/LF-Client");
 			GiteeRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GiteeHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), GiteeRow, 5.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			Ui()->DoLabel(&GiteeRow, "Gitee（国内）", 11.0f, TEXTALIGN_MC);
 
@@ -1382,6 +1399,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(Ui()->DoButtonLogic(&s_GitHubButton, 0, &GhRow, BUTTONFLAG_LEFT))
 				Client()->ViewLink("https://github.com/GuangYaoO/LF-Client");
 			GhRow.Draw(ColorRGBA(0.55f, 0.62f, 0.72f, GitHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), GhRow, 5.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			Ui()->DoLabel(&GhRow, "GitHub", 11.0f, TEXTALIGN_MC);
 		});
@@ -1390,9 +1408,12 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		struct SChangelog
 		{
 			const char *pVer;
-			const char *apLines[3];
+			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
+			{"20.6.5", {"设置页换粘土质感：卡片、通栏、弹窗、分类标签、按钮统一四边柔光与顶亮底暗", "记分板同套粘土：主面板、旁观者、键位帽与顶部柔光带，选中行与悬停行改为实体高亮", "按 Tab 开关记分板加滑入滑出过渡", "修记分板面板沿对角线撕出暗缝：四边形顶点纹理坐标改为顺时针顺序"}},
+			{"20.6.4", {"修胶囊贴图底色被乘成黑：有色胶囊（按钮玻璃高光、歌词胶囊）现在显示真实颜色", "封面外圈与播放键加光斑辉光：加法叠一层柔光，不走离屏后处理，开销可忽略", "歌词随开关从中间摊开、消失时向两侧收拢；收起动画不再先出框后出进度条", "退出或重启音乐软件后，歌词与辉光按时收起，不再残留在屏幕上"}},
+			{"20.6.3", {"呼吸光晕改为按当前范围实时烘焙，修范围拉小时光晕被压成一条矩形", "修岛体 1px 高光描边被画成半透明黑，大范围时两侧出现一道暗线", "「呼吸灯强度」改名「呼吸灯范围」：只改光晕厚度，不改亮度"}},
 			{"20.6.2", {"网易云封面全面修复：适配新版播放器页面、封面地址自动升 https、切歌立即刷新", "修封面显示后闪没、缓存命中丢总时长、进度条时长算错", "降卡顿：窗口标题读取加缓存，歌词 OCR 间隔 8 秒并复用缓冲"}},
 			{"20.6.1", {"恢复「长按 Shift 连发表情」：按住左键 Shift 连续发送轮盘悬停的表情", "灵动岛标题自适应与省略号截断改二分查找，呼吸灯 20 层降至 14 层", "展开态文本宽度缓存扩到 16 条，减少逐帧重复测量"}},
 			{"20.6", {"F1 控制台显示游戏内光标，不再用系统箭头", "更新脚本只等自己这一份进程，修掉替换卡住", "支持 20.6.01 这类三段版本号"}},
@@ -1402,7 +1423,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		};
 		const int LogCount = (int)(sizeof(aLog) / sizeof(aLog[0]));
 
-		DrawWidePanel(12.0f + 18.0f + 6.0f + (float)LogCount * 72.0f + 10.0f, [&](CUIRect Content) {
+		DrawWidePanel(12.0f + 18.0f + 6.0f + (float)LogCount * 87.0f + 10.0f, [&](CUIRect Content) {
 			CUIRect TitleRect, Body;
 			Content.HSplitTop(18.0f, &TitleRect, &Body);
 			TextRender()->TextColor(1.0f, 0.92f, 0.78f, 1.0f);
@@ -1425,7 +1446,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				Ui()->DoLabel(&Tag, aLog[i].pVer, 10.0f, TEXTALIGN_MC);
 
 				Body.HSplitTop(3.0f, nullptr, &Body);
-				for(int j = 0; j < 3; j++)
+				for(int j = 0; j < 4; j++)
 				{
 					if(!aLog[i].apLines[j])
 						break;
@@ -1472,6 +1493,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 					s_KeyPickerScroll = 0;
 				}
 				AddKeyBtn.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, AddKeyHovered ? 0.40f : 0.24f), IGraphics::CORNER_ALL, 4.0f);
+				DrawClayButton(Graphics(), AddKeyBtn, 4.0f);
 				Ui()->DoLabel(&AddKeyBtn, "＋ 添加按键", 10.0f, TEXTALIGN_MC);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 				Body.HSplitTop(5.0f, nullptr, &Body);
@@ -2021,6 +2043,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			Panel.x = MainView.x + (MainView.w - PanelW) / 2.0f;
 			Panel.y = MainView.y + (MainView.h - PanelH) / 2.0f;
 			Panel.Draw(ColorRGBA(0.040f, 0.050f, 0.078f, 0.99f), IGraphics::CORNER_ALL, 12.0f);
+			DrawGlassPanel(Graphics(), Panel, 12.0f);
 
 			CUIRect TopStrip = Panel;
 			TopStrip.h = 2.0f;
@@ -2189,6 +2212,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				}
 			}
 			AddCmdBtn.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, AddCmdHovered ? 0.42f : 0.26f), IGraphics::CORNER_ALL, 4.0f);
+			DrawClayButton(Graphics(), AddCmdBtn, 4.0f);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 0.95f);
 			Ui()->DoLabel(&AddCmdBtn, "＋ 添加指令", 10.0f, TEXTALIGN_MC);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2407,6 +2431,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				s_AddCmdOpen = false;
 			}
 			CloseRect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, CloseHovered ? 0.16f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+			DrawClayButton(Graphics(), CloseRect, 5.0f);
 			TextRender()->TextColor(0.90f, 0.92f, 1.0f, 0.95f);
 			Ui()->DoLabel(&CloseRect, "×", 14.0f, TEXTALIGN_MC);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2425,6 +2450,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				AP.x = Panel.x + (Panel.w - AW) / 2.0f;
 				AP.y = Panel.y + (Panel.h - AH) / 2.0f;
 				AP.Draw(ColorRGBA(0.055f, 0.068f, 0.10f, 0.99f), IGraphics::CORNER_ALL, 10.0f);
+				DrawGlassPanel(Graphics(), AP, 10.0f);
 				CUIRect AStrip = AP;
 				AStrip.h = 2.0f;
 				AStrip.Draw(Accent, IGraphics::CORNER_TL | IGraphics::CORNER_TR, 10.0f);
@@ -2490,9 +2516,11 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				}
 
 				AddOk.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, HasCmd2 ? (OkHovered ? 0.95f : 0.75f) : 0.22f), IGraphics::CORNER_ALL, 5.0f);
+				DrawClayButton(Graphics(), AddOk, 5.0f);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, HasCmd2 ? 1.0f : 0.45f);
 				Ui()->DoLabel(&AddOk, "添加", 11.0f, TEXTALIGN_MC);
 				AddCancel.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, CancelHovered ? 0.18f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+				DrawClayButton(Graphics(), AddCancel, 5.0f);
 				TextRender()->TextColor(0.90f, 0.93f, 0.98f, 0.95f);
 				Ui()->DoLabel(&AddCancel, "取消", 11.0f, TEXTALIGN_MC);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -2515,6 +2543,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		P.x = MainView.x + (MainView.w - PW) / 2.0f;
 		P.y = MainView.y + (MainView.h - PH) / 2.0f;
 		P.Draw(ColorRGBA(0.040f, 0.050f, 0.078f, 0.99f), IGraphics::CORNER_ALL, 12.0f);
+		DrawGlassPanel(Graphics(), P, 12.0f);
 		CUIRect Top2 = P;
 		Top2.h = 2.0f;
 		Top2.Draw(PickAccent, IGraphics::CORNER_TL | IGraphics::CORNER_TR, 12.0f);
@@ -2612,6 +2641,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		if(Ui()->DoButtonLogic(&s_PickCloseButton, 0, &Close2, BUTTONFLAG_LEFT))
 			s_KeyPickerOpen = false;
 		Close2.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Close2Hovered ? 0.16f : 0.08f), IGraphics::CORNER_ALL, 5.0f);
+		DrawClayButton(Graphics(), Close2, 5.0f);
 		TextRender()->TextColor(0.90f, 0.92f, 1.0f, 0.95f);
 		Ui()->DoLabel(&Close2, "×", 14.0f, TEXTALIGN_MC);
 		TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);

@@ -37,6 +37,7 @@ class CScoreboard : public CComponent
 	const char *GetTeamName(int Team) const;
 
 	bool m_Active;
+	float m_Anim = 0.0f;
 
 	IGraphics::CTextureHandle m_DeadTeeTexture;
 
