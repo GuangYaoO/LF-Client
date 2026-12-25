@@ -83,8 +83,22 @@ public:
 	int SnapInput(int *pData);
 	void ClampMousePos();
 	void ResetInput(int Dummy);
+	// 在当前世界屏幕坐标下画智能钩的扇形边界和目标高亮
+	void RenderAutoHookOverlay();
 
 private:
+	void ResetAutoHook();
+	bool AutoHookTargetValid(int Target, const vec2 &Origin, float Range, float EncodeDistance) const;
+	int AutoHookFindTarget(const vec2 &Origin, const vec2 &Aim, float Range) const;
+	void ApplyAutoHook(CNetObj_PlayerInput *pInput);
+
+	// 智能钩状态。m_AutoHookOrigin/Aim/Range 每 tick 更新，供 HUD 画预览。
+	int m_AutoHookTarget = -1;
+	vec2 m_AutoHookOrigin = vec2(0.0f, 0.0f);
+	vec2 m_AutoHookAim = vec2(1.0f, 0.0f);
+	float m_AutoHookRange = 0.0f;
+	bool m_AutoHookApplied = false;
+
 	/**
 	 * Mirrors the actions of the player selected in the "player sync" settings
 	 * (config `player_sync_name`) onto the local input.

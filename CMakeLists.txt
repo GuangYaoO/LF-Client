@@ -2730,6 +2730,8 @@ if(CLIENT)
     components/particles.h
     components/players.cpp
     components/players.h
+    components/quickpie.cpp
+    components/quickpie.h
     components/race_demo.cpp
     components/race_demo.h
     components/scoreboard.cpp

@@ -15,6 +15,7 @@
 #include "components/debughud.h"
 #include "components/effects.h"
 #include "components/emoticon.h"
+#include "components/quickpie.h"
 #include "components/freezebars.h"
 #include "components/ghost.h"
 #include "components/hud.h"
@@ -96,6 +97,11 @@ const char *CGameClient::DDNetVersionStr() const { return m_aDDNetVersionStr; }
 int CGameClient::ClientVersion7() const { return CLIENT_VERSION7; }
 const char *CGameClient::GetItemName(int Type) const { return m_NetObjHandler.GetObjName(Type); }
 
+// 自动切锤的武器保护名单：控制台入口（lf_guard / lf_guard_all / lf_guard_status）
+static void ConAutoHammerGuard(IConsole::IResult *pResult, void *pUserData);
+static void ConAutoHammerGuardAll(IConsole::IResult *pResult, void *pUserData);
+static void ConAutoHammerGuardStatus(IConsole::IResult *pResult, void *pUserData);
+
 void CGameClient::OnConsoleInit()
 {
 	m_pEngine = Kernel()->RequestInterface<IEngine>();
@@ -153,6 +159,7 @@ void CGameClient::OnConsoleInit()
 					      &m_Hud,
 					      &m_Spectator,
 					      &m_Emoticon,
+					      &m_QuickPie, // 饼状快捷栏，画在表情轮盘之上
 					      &m_InfoMessages,
 					      &m_Chat,
 					      &m_Broadcast,
@@ -177,6 +184,7 @@ void CGameClient::OnConsoleInit()
 						  &m_Motd, // for pressing esc to remove it
 						  &m_Spectator,
 						  &m_Emoticon,
+						  &m_QuickPie,
 						  &m_ImportantAlert,
 						  &m_Menus,
 						  &m_Controls,
@@ -195,6 +203,9 @@ void CGameClient::OnConsoleInit()
 	Console()->Register("team", "i[team-id]", CFGFLAG_CLIENT, ConTeam, this, "Switch team");
 	Console()->Register("kill", "", CFGFLAG_CLIENT, ConKill, this, "Kill yourself to restart");
 	Console()->Register("ready_change", "", CFGFLAG_CLIENT, ConReadyChange7, this, "Change ready state (0.7 only)");
+	Console()->Register("lf_guard", "?i[weapon]", CFGFLAG_CLIENT, ConAutoHammerGuard, this, "Toggle auto hammer guard switch, or toggle the guard bit of one weapon (1 gun / 2 shotgun / 3 grenade / 4 laser / 5 knife)");
+	Console()->Register("lf_guard_all", "i[on]", CFGFLAG_CLIENT, ConAutoHammerGuardAll, this, "Guard all functional weapons (1) or clear the guard list (0)");
+	Console()->Register("lf_guard_status", "", CFGFLAG_CLIENT, ConAutoHammerGuardStatus, this, "Print the current auto hammer guard list");
 
 	// register game commands to allow the client prediction to load settings from the map
 	Console()->Register("tune", "s[tuning] ?f[value]", CFGFLAG_GAME, ConTuneParam, this, "Tune variable to value");
@@ -3448,6 +3459,53 @@ void CGameClient::ConReadyChange7(IConsole::IResult *pResult, void *pUserData)
 	CGameClient *pClient = static_cast<CGameClient *>(pUserData);
 	if(pClient->Client()->State() == IClient::STATE_ONLINE)
 		pClient->SendReadyChange7();
+}
+
+static const char *s_apGuardWeaponNames[6] = {"锤", "手枪", "霰弹", "榴弹", "激光", "刀"};
+
+static void ConAutoHammerGuard(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameClient *pClient = static_cast<CGameClient *>(pUserData);
+	char aBuf[256];
+	if(pResult->NumArguments() == 0)
+	{
+		g_Config.m_ClAutoHammerGuard ^= 1;
+		str_format(aBuf, sizeof(aBuf), "保护名单：%s", g_Config.m_ClAutoHammerGuard ? "开" : "关");
+		pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", aBuf);
+		return;
+	}
+
+	const int Weapon = pResult->GetInteger(0);
+	if(Weapon <= 0 || Weapon >= NUM_WEAPONS)
+	{
+		pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", "参数只用武器序号 1-5（1 手枪 / 2 霰弹 / 3 榴弹 / 4 激光 / 5 刀），锤子不参与保护");
+		return;
+	}
+	g_Config.m_ClAutoHammerGuardWeapons ^= (1 << Weapon);
+	str_format(aBuf, sizeof(aBuf), "保护名单里的 %s（%d）已%s", s_apGuardWeaponNames[Weapon], Weapon, (g_Config.m_ClAutoHammerGuardWeapons & (1 << Weapon)) ? "勾上" : "取消");
+	pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", aBuf);
+}
+
+static void ConAutoHammerGuardAll(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameClient *pClient = static_cast<CGameClient *>(pUserData);
+	const bool On = pResult->GetInteger(0) != 0;
+	g_Config.m_ClAutoHammerGuardWeapons = On ? 62 : 0;
+	pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", On ? "保护名单：除锤子外全勾" : "保护名单：全清");
+}
+
+static void ConAutoHammerGuardStatus(IConsole::IResult *pResult, void *pUserData)
+{
+	(void)pResult;
+	CGameClient *pClient = static_cast<CGameClient *>(pUserData);
+	char aBuf[256];
+	str_format(aBuf, sizeof(aBuf), "保护名单 %s，掩码 %d：", g_Config.m_ClAutoHammerGuard ? "开" : "关", g_Config.m_ClAutoHammerGuardWeapons);
+	pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", aBuf);
+	for(int i = 1; i < NUM_WEAPONS; i++)
+	{
+		str_format(aBuf, sizeof(aBuf), "  %d %s：%s", i, s_apGuardWeaponNames[i], (g_Config.m_ClAutoHammerGuardWeapons & (1 << i)) ? "保护" : "不保护");
+		pClient->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "lf_guard", aBuf);
+	}
 }
 
 void CGameClient::ConchainLanguageUpdate(IConsole::IResult *pResult, void *pUserData, IConsole::FCommandCallback pfnCallback, void *pCallbackUserData)

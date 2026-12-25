@@ -8,6 +8,9 @@
 
 #include <generated/protocol.h>
 
+#include <string>
+#include <vector>
+
 #include <game/client/component.h>
 #include <game/client/music_island.h>
 
@@ -80,6 +83,19 @@ class CHud : public CComponent
 
 	int m_LastSpectatorCountTick;
 	void RenderSpectatorCount();
+	// 观察者名单：最多显示 10 个名字，外加一行“+N”汇总
+	static constexpr int MAX_WATCHER_LINES = 11;
+	static constexpr float WATCHER_FONT_SIZE = 6.0f;
+	int m_WatchersLastUpdateTick = -1;
+	std::vector<std::string> m_vWatchers;
+	STextContainerIndex m_aWatcherTextContainers[MAX_WATCHER_LINES];
+	float m_aWatcherTextWidths[MAX_WATCHER_LINES] = {};
+	int m_WatcherLineCount = 0;
+	int m_WatchersCacheMax = -1;
+	float GetSpectatorCountTopY() const;
+	void ClearWatchers();
+	void UpdateWatchers();
+	void RenderWatcherList();
 	void RenderDummyActions();
 	void RenderTargetInfoOverlay();
 	void RenderPlayerRow();
@@ -144,7 +160,7 @@ private:
 	int m_TimeCpLastReceivedTick;
 	bool m_ShowFinishTime;
 
-	inline float GetMovementInformationBoxHeight();
+	inline float GetMovementInformationBoxHeight() const;
 	inline int GetDigitsIndex(int Value, int Max);
 
 	// Quad Offsets

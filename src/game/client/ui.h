@@ -399,6 +399,12 @@ public:
 		vec2 m_ScrollAmount = vec2(0.0f, 0.0f);
 	};
 
+	/**
+	 * 粘土控件开关：为 true 时，共享控件（复选框 / 菜单按钮 / 水平滑条 / 列表行）
+	 * 改用粘土外观，交互逻辑与矩形不变。由设置页在渲染自己之前打开，别处保持 false。
+	 */
+	bool m_ClayControls = false;
+
 private:
 	bool m_Enabled;
 

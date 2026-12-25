@@ -3278,7 +3278,7 @@ void CClient::Run()
 
 	LoadDebugFont();
 
-	if(Steam()->GetPlayerName())
+	if(Steam()->GetPlayerName() && str_utf8_check(Steam()->GetPlayerName()))
 	{
 		str_copy(g_Config.m_SteamName, Steam()->GetPlayerName());
 	}

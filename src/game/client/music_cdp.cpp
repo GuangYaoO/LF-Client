@@ -304,7 +304,9 @@ namespace
 		int Total = 0;
 		while(Total < (int)sizeof(aResp) - 1)
 		{
-			int Got = (int)recv(S, aResp + Total, (int)sizeof(aResp) - 1 - Total, 0);
+			// 一次只读 1 字节：Chrome 可能在握手响应之后紧接着把首帧数据一起送来，
+			// 若这里把两者全读进 aResp，后面的 WebSocket 正文就会丢掉首帧、永远错位。
+			int Got = (int)recv(S, aResp + Total, 1, 0);
 			if(Got <= 0)
 				return false;
 			Total += Got;
@@ -347,54 +349,133 @@ namespace
 		return Ok;
 	}
 
+	bool RecvAll(SOCKET S, void *pOut, int Len)
+	{
+		int Total = 0;
+		while(Total < Len)
+		{
+			const int Got = (int)recv(S, (char *)pOut + Total, Len - Total, 0);
+			if(Got <= 0)
+				return false;
+			Total += Got;
+		}
+		return true;
+	}
+
+	// 回应服务端的 ping。浏览器的调试端口偶尔会 ping，而 CDP 的回复也可能被拆成多帧；
+	// 旧实现只收第一帧、遇到控制帧就直接断开，于是只要碰上就永远退回 SMTC / 彩虹文字。
+	bool WsSendControl(SOCKET S, int Op, const unsigned char *pData, int Len)
+	{
+		unsigned char aHead[6];
+		aHead[0] = (unsigned char)(0x80 | Op);
+		aHead[1] = (unsigned char)(0x80 | Len);
+		for(int i = 0; i < 4; i++)
+			aHead[2 + i] = (unsigned char)(rand() & 0xff);
+		unsigned char aMasked[125];
+		for(int i = 0; i < Len; i++)
+			aMasked[i] = (unsigned char)(pData[i] ^ aHead[2 + (i % 4)]);
+		return SendAll(S, (const char *)aHead, 6) && SendAll(S, (const char *)aMasked, Len);
+	}
+
 	bool WsRecvText(SOCKET S, char *pOut, int OutSize)
 	{
-		unsigned char aHead[8];
-		int Got = (int)recv(S, (char *)aHead, 2, 0);
-		if(Got != 2)
-			return false;
-		const int Op = aHead[0] & 0x0f;
-		const bool Masked = (aHead[1] & 0x80) != 0;
-		long long Payload = aHead[1] & 0x7f;
-		if(Payload == 126)
-		{
-			unsigned char aExt[2];
-			if(recv(S, (char *)aExt, 2, 0) != 2)
-				return false;
-			Payload = ((long long)aExt[0] << 8) | aExt[1];
-		}
-		else if(Payload == 127)
-		{
-			unsigned char aExt[8];
-			if(recv(S, (char *)aExt, 8, 0) != 8)
-				return false;
-			Payload = ((long long)aExt[0] << 56) | ((long long)aExt[1] << 48) | ((long long)aExt[2] << 40) |
-				  ((long long)aExt[3] << 32) | ((long long)aExt[4] << 24) | ((long long)aExt[5] << 16) |
-				  ((long long)aExt[6] << 8) | (long long)aExt[7];
-		}
-		if(Masked)
-		{
-			unsigned char aMask[4];
-			if(recv(S, (char *)aMask, 4, 0) != 4)
-				return false;
-		}
-		if(Payload <= 0 || Payload > OutSize - 1)
-			return false;
-
 		int Total = 0;
-		while(Total < (int)Payload)
+		bool Started = false;
+		for(int Frames = 0; Frames < 256; Frames++)
 		{
-			int More = (int)recv(S, pOut + Total, (int)Payload - Total, 0);
-			if(More <= 0)
+			unsigned char aHead[8];
+			if(!RecvAll(S, aHead, 2))
 				return false;
-			Total += More;
-		}
-		pOut[Total] = 0;
+			const bool Fin = (aHead[0] & 0x80) != 0;
+			const int Op = aHead[0] & 0x0f;
+			const bool Masked = (aHead[1] & 0x80) != 0;
+			unsigned long long Payload = aHead[1] & 0x7f;
+			if(Payload == 126)
+			{
+				unsigned char aExt[2];
+				if(!RecvAll(S, aExt, 2))
+					return false;
+				Payload = ((unsigned long long)aExt[0] << 8) | aExt[1];
+			}
+			else if(Payload == 127)
+			{
+				unsigned char aExt[8];
+				if(!RecvAll(S, aExt, 8))
+					return false;
+				Payload = 0;
+				for(int i = 0; i < 8; i++)
+					Payload = (Payload << 8) | aExt[i];
+			}
+			unsigned char aMask[4] = {0, 0, 0, 0};
+			if(Masked && !RecvAll(S, aMask, 4))
+				return false;
 
-		// 控制帧不当作结果（音乐客户端不会发 ping，保险起见跳过）
-		if(Op != 1 && Op != 0)
-			return false;
-		return true;
+			// 浏览器 → 客户端的帧通常不加掩码；控制帧（ping/pong/close）单独处理。
+			if(Op == 8)
+				return false;
+			if(Op == 9 || Op == 10)
+			{
+				if(Payload > 125)
+					return false;
+				unsigned char aCtrl[125];
+				if(Payload > 0 && !RecvAll(S, aCtrl, (int)Payload))
+					return false;
+				if(Masked)
+				for(unsigned long long i = 0; i < Payload; i++)
+					aCtrl[i] ^= aMask[i % 4];
+				if(Op == 9 && !WsSendControl(S, 10, aCtrl, (int)Payload))
+					return false;
+				continue;
+			}
+			if(Op == 1)
+			{
+				if(Started)
+					return false;
+				Started = true;
+			}
+			else if(Op == 0)
+			{
+				if(!Started)
+					return false;
+			}
+			else
+				return false;
+
+			if(Payload > (unsigned long long)(OutSize - 1 - Total))
+				return false;
+			if(Payload > 0 && !RecvAll(S, pOut + Total, (int)Payload))
+				return false;
+			if(Masked)
+				for(unsigned long long i = 0; i < Payload; i++)
+					pOut[Total + (int)i] ^= aMask[i % 4];
+			Total += (int)Payload;
+			if(Fin)
+			{
+				if(!Started)
+					return false;
+				pOut[Total] = 0;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// CDP 可能先推送调试事件（或者上一轮留下的响应），按 id 找到本次命令的结果再返回。
+	bool WsRecvResponse(SOCKET S, const char *pId, char *pOut, int OutSize)
+	{
+		for(int Tries = 0; Tries < 16; Tries++)
+		{
+			if(!WsRecvText(S, pOut, OutSize))
+				return false;
+			const char *pIdPos = StrFind(pOut, "\"id\":");
+			if(!pIdPos)
+				continue;
+			pIdPos += 5;
+			const int IdLen = StrLength(pId);
+			if(StrCompNum(pIdPos, pId, IdLen) && (pIdPos[IdLen] == ',' || pIdPos[IdLen] == '}'))
+				return true;
+		}
+		return false;
 	}
 
 	// ---------- 全局状态 ----------
@@ -549,16 +630,16 @@ namespace
 	}
 
 	// 发一句 JS 并吃掉它的响应，保证后面的 ReadPosition 读到的仍是自己那条回复
-	void RunCommand(SOCKET S, const char *pJs)
+	bool RunCommand(SOCKET S, const char *pJs)
 	{
 		char aMsg[2048];
 		snprintf(aMsg, sizeof(aMsg),
 			"{\"id\":2,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"%s\",\"returnByValue\":true}}",
 			pJs);
 		if(!WsSendText(S, aMsg))
-			return;
+			return false;
 		static char s_aResp[2048];
-		WsRecvText(S, s_aResp, sizeof(s_aResp));
+		return WsRecvResponse(S, "2", s_aResp, sizeof(s_aResp));
 	}
 
 	// 读进度滑条 + 歌词当前句：value=当前秒数，max=总秒数；
@@ -572,8 +653,10 @@ namespace
 			"(()=>{const s=document.querySelector('input[type=range]');"
 			"const ul=document.querySelector('ul.lyric');const lis=ul?ul.children:[];"
 			"let c='',n='';for(let i=0;i<lis.length;i++){"
-			"if((' '+lis[i].className+' ').indexOf(' current ')>=0){c=lis[i].textContent;"
-			"if(i+1<lis.length)n=lis[i+1].textContent;break}}"
+			// textContent 会把双语行的原文+译文直接拼成一串；innerText 有换行，只取第一行=原文。
+			// 注意：这段 JS 会直接放进 JSON 的 expression 字段，JS 的 \n 转义在这里必须写成 C++ 的 \\\\n。
+			"if((' '+lis[i].className+' ').indexOf(' current ')>=0){c=(lis[i].innerText||lis[i].textContent||'').trim().split('\\\\n')[0];"
+			"if(i+1<lis.length)n=(lis[i+1].innerText||lis[i+1].textContent||'').trim().split('\\\\n')[0];break}}"
 			"const clean=t=>(t||'').split('|').join('/').trim().slice(0,120);"
 			// 取「面积最大的那张 126.net 图」当封面：新版客户端把播放条换成了
 			// CSS Modules 的哈希 class，老的 .m-playbar 已经不存在；而页面上还有
@@ -615,7 +698,7 @@ namespace
 			return false;
 
 		static char s_aResp[8192];
-		if(!WsRecvText(S, s_aResp, sizeof(s_aResp)))
+		if(!WsRecvResponse(S, "1", s_aResp, sizeof(s_aResp)))
 			return false;
 
 		const char *pValue = StrFind(s_aResp, "\"value\":\"");
@@ -799,8 +882,16 @@ namespace
 							g_CmdPending = false;
 						}
 					}
-					if(HasCmd)
-						RunCommand(S, CmdJs.c_str());
+					if(HasCmd && !RunCommand(S, CmdJs.c_str()))
+					{
+						// 命令没收到回复，流可能已经错位/断开；下一轮重连。
+						closesocket(S);
+						S = INVALID_SOCKET;
+						LastPos = -1;
+						std::lock_guard<std::mutex> Lock(g_Global.m_Mutex);
+						g_Global.m_Snap.m_Valid = false;
+						StrCopy(g_Global.m_aDiag, "cdp: 命令无响应", sizeof(g_Global.m_aDiag));
+					}
 				}
 
 				long long PosMs = 0, DurMs = 0;

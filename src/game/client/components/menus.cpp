@@ -2,6 +2,7 @@
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 
 #include "menus.h"
+#include "ui_clay_controls.h"
 
 #include <base/color.h>
 #include <base/dbg.h>
@@ -138,7 +139,10 @@ int CMenus::DoButton_Menu(CButtonContainer *pButtonContainer, const char *pText,
 		Color = ColorRGBA(0.6f, 0.6f, 0.6f, 0.5f);
 	Color.a *= Ui()->ButtonColorMul(pButtonContainer);
 
-	pRect->Draw(Color, Corners, Rounding);
+	if(Ui()->m_ClayControls)
+		UiClayMenuButton(Graphics(), *pRect, Corners, Rounding, Checked != 0, Ui()->ButtonColorMul(pButtonContainer));
+	else
+		pRect->Draw(Color, Corners, Rounding);
 
 	if(pImageName)
 	{
@@ -295,7 +299,10 @@ int CMenus::DoButton_CheckBox_Common(const void *pId, const char *pText, const c
 	Label.VSplitLeft(5.0f, nullptr, &Label);
 
 	Box.Margin(2.0f, &Box);
-	Box.Draw(ColorRGBA(1, 1, 1, 0.25f * Ui()->ButtonColorMul(pId)), IGraphics::CORNER_ALL, 3.0f);
+	if(Ui()->m_ClayControls)
+		UiClayCheckBox(Graphics(), Box, *pBoxText != '\0', Ui()->HotItem() == pId);
+	else
+		Box.Draw(ColorRGBA(1, 1, 1, 0.25f * Ui()->ButtonColorMul(pId)), IGraphics::CORNER_ALL, 3.0f);
 
 	const bool Checkable = *pBoxText == 'X';
 	if(Checkable)
@@ -1409,6 +1416,10 @@ void CMenus::Render()
 {
 	Ui()->MapScreen();
 	Ui()->SetMouseSlow(false);
+
+	// 粘土控件是全站底噪：每帧开头先打开，设置页在 RenderSettings 里先关、再由各页自己开，
+	// 这样主页/ESC 菜单/服务器列表在冷启动第一帧就是粘土观感，不会等进过设置才变。
+	Ui()->m_ClayControls = true;
 
 	UpdateTick();
 

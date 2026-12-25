@@ -13,6 +13,8 @@
 
 #include <engine/graphics.h>
 
+#include "ui_clay_palette.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -148,6 +150,7 @@ static void UiClayBandV(IGraphics *pGfx, const CUIRect &Rect, float Inset, float
 static void UiClayPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding, float Strength = 1.0f)
 {
 	UiClayEnsureTextures(pGfx);
+	Strength *= UiClayRimScale();
 	if(!s_UiClayFaceTex.IsValid() || Rect.w <= 24.0f || Rect.h <= 24.0f || Strength <= 0.0f)
 		return;
 
@@ -155,16 +158,16 @@ static void UiClayPanel(IGraphics *pGfx, const CUIRect &Rect, float Rounding, fl
 	// 45% 时带子末端落在弧线内侧，且那里的 alpha 已经淡到 0，既不溢出也不出现硬边。
 	const float In = Rounding * 0.45f;
 
-	UiClayQuad(pGfx, s_UiClayFaceTex, Rect, ColorRGBA(1.0f, 1.0f, 1.0f, 0.16f * Strength),
+	UiClayQuad(pGfx, s_UiClayFaceTex, Rect, UiClayHighlight(0.16f * Strength),
 		0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
 
 	// 边光带要够长才像光，太窄就是一条横带：上下各占一半高度、最多 72px
 	const float L = std::min(20.0f, Rect.w * 0.5f);
 	const float T = std::min(72.0f, Rect.h * 0.5f);
-	UiClayBandH(pGfx, Rect, In, Rect.y, T, ColorRGBA(1.0f, 1.0f, 1.0f, 0.14f * Strength), true);
+	UiClayBandH(pGfx, Rect, In, Rect.y, T, UiClayHighlight(0.14f * Strength), true);
 	UiClayBandH(pGfx, Rect, In, Rect.y + Rect.h - T, T, ColorRGBA(0.0f, 0.0f, 0.0f, 0.20f * Strength), false);
-	UiClayBandV(pGfx, Rect, In, Rect.x, L, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength), true);
-	UiClayBandV(pGfx, Rect, In, Rect.x + Rect.w - L, L, ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f * Strength), false);
+	UiClayBandV(pGfx, Rect, In, Rect.x, L, UiClayHighlight(0.10f * Strength), true);
+	UiClayBandV(pGfx, Rect, In, Rect.x + Rect.w - L, L, UiClayHighlight(0.10f * Strength), false);
 }
 
 // 按钮用轻量版：只顶亮 + 底暗，不铺整块渐变，免得糊掉文字
@@ -173,11 +176,12 @@ static void UiClayButton(IGraphics *pGfx, const CUIRect &Rect, float Rounding, b
 	UiClayEnsureTextures(pGfx);
 	if(!s_UiClayRimTex.IsValid() || Rect.h < 8.0f || Rect.w < 8.0f)
 		return;
+	const float Rim = UiClayRimScale();
 	const float In = Rounding * 0.45f;
 	const float Band = std::min(Rect.h * (Strong ? 0.48f : 0.45f), Strong ? 16.0f : 14.0f);
-	const float TopA = Strong ? 0.33f : 0.15f;
-	const float BotA = Strong ? 0.35f : 0.16f;
-	UiClayBandH(pGfx, Rect, In, Rect.y, Band, ColorRGBA(1.0f, 1.0f, 1.0f, TopA), true);
+	const float TopA = (Strong ? 0.33f : 0.15f) * Rim;
+	const float BotA = (Strong ? 0.35f : 0.16f) * Rim;
+	UiClayBandH(pGfx, Rect, In, Rect.y, Band, UiClayHighlight(TopA), true);
 	UiClayBandH(pGfx, Rect, In, Rect.y + Rect.h - Band, Band, ColorRGBA(0.0f, 0.0f, 0.0f, BotA), false);
 }
 

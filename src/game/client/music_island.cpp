@@ -547,7 +547,7 @@ void CMusicIsland::ParseLrc(const char *pText, std::vector<SLyricLine> *pOut)
 			// 跳过首尾空白
 			while(*pScan == ' ' || *pScan == '\t')
 				pScan++;
-			SLyricLine Line;
+			SLyricLine Line = {};
 			Line.m_TimeMs = BestMs;
 			str_copy(Line.m_aText, pScan, sizeof(Line.m_aText));
 			pOut->push_back(Line);
@@ -558,6 +558,31 @@ void CMusicIsland::ParseLrc(const char *pText, std::vector<SLyricLine> *pOut)
 	std::sort(pOut->begin(), pOut->end(), [](const SLyricLine &a, const SLyricLine &b) {
 		return a.m_TimeMs < b.m_TimeMs;
 	});
+}
+
+// 把网易云 tlyric 的译文按时间戳并入主歌词。译文和原文来自同一首歌、
+// 同一条时间轴；留 100ms 容差兜住个别接口只保留两位小数的差异。
+static void MergeLrcTranslations(std::vector<SLyricLine> *pLines, const std::vector<SLyricLine> &vTrans)
+{
+	for(SLyricLine &Line : *pLines)
+	{
+		Line.m_aTrans[0] = 0;
+		const SLyricLine *pBest = nullptr;
+		int BestDiff = 101;
+		for(const SLyricLine &T : vTrans)
+		{
+			const int Diff = abs(T.m_TimeMs - Line.m_TimeMs);
+			if(Diff < BestDiff)
+			{
+				BestDiff = Diff;
+				pBest = &T;
+				if(!Diff)
+					break;
+			}
+		}
+		if(pBest && pBest->m_aText[0] && str_comp(pBest->m_aText, Line.m_aText) != 0)
+			str_copy(Line.m_aTrans, pBest->m_aText, sizeof(Line.m_aTrans));
+	}
 }
 
 // ---- OCR 校正：把「网易云界面上看到的歌词句」换回真实播放位置 ----
@@ -753,7 +778,7 @@ void CMusicIsland::LyricSearchRequest(const char *pTitle)
 void CMusicIsland::LyricFetchRequest(const char *pId)
 {
 	char aUrl[512];
-	str_format(aUrl, sizeof(aUrl), "https://music.163.com/api/song/lyric?id=%s&lv=1", pId);
+	str_format(aUrl, sizeof(aUrl), "https://music.163.com/api/song/lyric?id=%s&lv=1&tv=1", pId);
 	s_pLyricReq = HttpGet(aUrl);
 	s_pLyricReq->Timeout(CTimeout{10000, 0, 8192, 10});
 	s_pLyricReq->WriteToMemory();
@@ -1460,6 +1485,14 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 					if(pLyric)
 					{
 						ParseLrc(json_string_get(pLyric), &s_vLyricLines);
+						const json_value *pTlrc = json_object_get(pJson, "tlyric");
+						const json_value *pTrans = pTlrc ? json_object_get(pTlrc, "lyric") : nullptr;
+						if(pTrans && pTrans->type == json_string && pTrans->u.string.ptr && pTrans->u.string.length > 0)
+						{
+							std::vector<SLyricLine> vTrans;
+							ParseLrc(pTrans->u.string.ptr, &vTrans);
+							MergeLrcTranslations(&s_vLyricLines, vTrans);
+						}
 						str_format(s_aLyricDiag, sizeof(s_aLyricDiag), "GOTLRC-%d", (int)s_vLyricLines.size());
 
 						// 歌词既然按 song id 取到了，封面就顺手用同一个 id 抓：
@@ -1688,7 +1721,7 @@ void CMusicIsland::UpdateLyricState(const char *pTitle, const char *pArtist, int
 							s_vLyricLines.clear();
 							for(const SQrcLine &Line : s_vQrcLines)
 							{
-								SLyricLine L;
+								SLyricLine L = {};
 								L.m_TimeMs = Line.m_StartMs;
 								str_copy(L.m_aText, Line.m_Text.c_str(), sizeof(L.m_aText));
 								s_vLyricLines.push_back(L);
@@ -1973,6 +2006,15 @@ static double s_AutoToastUntil = 0.0;
 // time_get() 返回的是纳秒计数，不是秒；这里统一换成秒单位的时钟，
 // 否则 30 秒倒计时会按 30 纳秒算，弹出后一帧就消失。
 static double IslandNowSec() { return (double)time_get() / (double)time_freq(); }
+
+void MusicIslandNotifyFeatureToggle(const char *pLabel, bool On)
+{
+	if(pLabel == nullptr || pLabel[0] == 0)
+		return;
+	str_format(s_aAutoToastText, sizeof(s_aAutoToastText), "%s %s", pLabel, On ? "已开启" : "已关闭");
+	s_AutoToastOn = On;
+	s_AutoToastUntil = IslandNowSec() + 2.0;
+}
 
 // 服务端消息里的名字常带前导「*** 」和颜色控制字节（渲染成方框），
 // 显示前先洗一遍：去掉前导星号/空格、丢掉控制字符，只留能看的部分。
@@ -3896,10 +3938,12 @@ void CMusicIsland::Render(float Width, float Height)
 				Graphics()->ClipDisable();
 			NoteLyricLine(Text.c_str(), LyricFontSize, LyricY, ColorRGBA(1.00f, 0.86f, 0.42f, 1.0f));
 		}
-		else if(!s_bUseQQSource && CdpOk && Cdp.m_aCurLine[0])
+		else if(!s_bUseQQSource && CdpOk && Cdp.m_aCurLine[0] && s_vLyricLines.empty())
 		{
 			// 这首搜不到 LRC，但网易云页面上既有高亮句也有下一句。
 			// 直接照它的顺序画：上排大字=正在唱的这句，下排小字=下一句。
+			// 注意：LRC 已经取到（尤其是带官方译文）时必须继续走下面的 LRC 分支，
+			// CDP 的 textContent 只有原文、看不到译文，不能被它抢先生效。
 			const float BigSizeL = 8.0f;
 			const float SmallSizeL = 5.0f;
 			const float YBigL = Height - 17.0f;
@@ -3959,6 +4003,13 @@ void CMusicIsland::Render(float Width, float Height)
 						AnchorIdx = i;
 						break;
 					}
+					// 网易双语行的 textContent 是「原文译文」连在一起；原文是它的前缀
+					const int LineLen = (int)str_length(aLine);
+					if(LineLen >= 4 && str_startswith(aAnchor, aLine))
+					{
+						AnchorIdx = i;
+						break;
+					}
 				}
 				if(AnchorIdx >= 0)
 					CurIdx = AnchorIdx;
@@ -3999,11 +4050,13 @@ void CMusicIsland::Render(float Width, float Height)
 				// 换句时上一句向上淡出、下一句上移变大，后一句再从底部补进来。
 				static int s_LyricLastIdx = -1;
 				static double s_LyricTransStart = 0.0;
+				static double s_LyricPairStart = 0.0;
 				if(CurIdx != s_LyricLastIdx)
 				{
 					// 拖动进度条/换歌这种大跳不做动画，直接定位
 					const bool bJump = CurIdx < 0 || s_LyricLastIdx < 0 || CurIdx - s_LyricLastIdx > 1;
 					s_LyricTransStart = bJump ? 0.0 : time_get();
+					s_LyricPairStart = s_LyricTransStart;
 					s_LyricLastIdx = CurIdx;
 				}
 				double TransP = 0.0;
@@ -4016,11 +4069,23 @@ void CMusicIsland::Render(float Width, float Height)
 					else
 						TransP = Elapsed / TransDur;
 				}
+				// 双语歌词的原文和译文是一整块。给这块更长的过场时间，并让旧块轻轻上移、
+				// 新块从下方浮上来；两块用五次缓动交叉淡变，首尾速度为零，不会卡在换句瞬间。
+				double PairP = 0.0;
+				const double PairDur = 0.42;
+				if(s_LyricPairStart > 0.0)
+				{
+					const double Elapsed = (double)(time_get() - s_LyricPairStart) / (double)time_freq();
+					if(Elapsed >= PairDur)
+						s_LyricPairStart = 0.0;
+					else
+						PairP = Elapsed / PairDur;
+				}
 
 				const float BigSize = 8.0f;
-				const float SmallSize = 5.0f;
-				const float YBig = Height - 17.0f;
-				const float YSmall = Height - 8.0f;
+				const float SmallSize = 6.3f;
+				const float YBig = Height - 19.5f;
+				const float YSmall = Height - 9.5f;
 				const float Shift = 15.0f;
 				// 这一支的过场钥匙用「当前句文本」：换句才重新开机，两句同时在场时宽度同步展开
 				const float TvR = TvReveal(CurIdx >= 0 && CurIdx < (int)s_vLyricLines.size() ? s_vLyricLines[CurIdx].m_aText : "");
@@ -4053,8 +4118,43 @@ void CMusicIsland::Render(float Width, float Height)
 					if(bTvClip)
 						Graphics()->ClipDisable();
 				};
-
-				if(TransP <= 0.0)
+				// 有官方译文时：原文保持上方金色大字，译文紧贴下方也随当前句一起亮成金色。
+				// 没译文（纯音乐/间奏/接口没提供）时继续原来的「当前句 + 下一句」滚动。
+				bool bAnyTrans = false;
+				for(const SLyricLine &L : s_vLyricLines)
+				{
+					if(L.m_aTrans[0])
+					{
+						bAnyTrans = true;
+						break;
+					}
+				}
+				auto DrawTransPair = [&](int Idx, float Alpha, float YOffset) {
+					if(Idx < 0 || Idx >= (int)s_vLyricLines.size() || Alpha <= 0.01f)
+						return;
+					DrawLyricLine(Idx, YBig + YOffset, BigSize, Alpha, true);
+					const char *pTr = s_vLyricLines[Idx].m_aTrans;
+					if(pTr[0])
+					{
+						const float TW = TextRender()->TextWidth(SmallSize, pTr, -1, -1.0f);
+						TextRender()->TextColor(1.00f, 0.86f, 0.42f, Alpha);
+						TextRender()->Text(Width / 2.0f - TW / 2.0f, YSmall + YOffset, SmallSize, pTr, -1.0f);
+					}
+				};
+				if(bAnyTrans && PairP <= 0.0)
+				{
+					DrawTransPair(CurIdx, 1.0f, 0.0f);
+				}
+				else if(bAnyTrans)
+				{
+					const float T = std::clamp((float)PairP, 0.0f, 1.0f);
+					// 五次平滑曲线：换句刚开始和收尾时都几乎没有速度突变。
+					const float Smooth = T * T * T * (T * (T * 6.0f - 15.0f) + 10.0f);
+					const float Drift = 3.2f; // 下方的译文也能完整留在屏幕里
+					DrawTransPair(CurIdx - 1, 1.0f - Smooth, -Drift * Smooth);
+					DrawTransPair(CurIdx, Smooth, Drift * (1.0f - Smooth));
+				}
+				else if(TransP <= 0.0)
 				{
 					DrawLyricLine(CurIdx, YBig, BigSize, 1.0f, true);
 					DrawLyricLine(CurIdx + 1, YSmall, SmallSize, 0.55f, false);
@@ -4505,9 +4605,7 @@ void CMusicIsland::UpdateAutoFeatures()
 					str_format(aBuf, sizeof(aBuf), "AUTO key %s -> %d", Bind.m_pName, *Bind.m_pToggle);
 					AutoLog(aBuf);
 					// 左边弹一条提示：功能名 + 当前是开还是关
-					str_format(s_aAutoToastText, sizeof(s_aAutoToastText), "%s %s", Bind.m_pLabel, *Bind.m_pToggle ? "已开启" : "已关闭");
-					s_AutoToastOn = *Bind.m_pToggle != 0;
-					s_AutoToastUntil = IslandNowSec() + 2.0;
+					MusicIslandNotifyFeatureToggle(Bind.m_pLabel, *Bind.m_pToggle != 0);
 				}
 			}
 		}
@@ -4567,7 +4665,7 @@ void CMusicIsland::UpdateAutoFeatures()
 	}
 	s_WasFrozen = Frozen;
 
-	// 长按 LeftShift 一直发，松开停（按住期间压制轮盘，免得反复弹出）
+	// 9) 长按 LeftShift 一直发，松开停
 	static double s_LastShiftMs = 0.0;
 	static double s_WheelShownMs = 0.0;
 	static bool s_WheelClosedThisPress = false;

@@ -1,6 +1,7 @@
 /* (c) Magnus Auvinen. See licence.txt in the root of the distribution for more information. */
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 #include "ui_listbox.h"
+#include "components/ui_clay_controls.h"
 
 #include <base/vmath.h>
 
@@ -155,7 +156,9 @@ CListboxItem CListBox::DoNextItem(const void *pId, bool Selected, float CornerRa
 	}
 
 	// process input, regard selected index
-	if(m_ListBoxNewSelected == ThisItemIndex)
+	const bool RowSelected = m_ListBoxNewSelected == ThisItemIndex;
+	const bool RowHovered = Ui()->HotItem() == pId && !m_ScrollRegion.Animating();
+	if(RowSelected)
 	{
 		if(m_Active)
 		{
@@ -165,12 +168,19 @@ CListboxItem CListBox::DoNextItem(const void *pId, bool Selected, float CornerRa
 				Ui()->SetActiveItem(nullptr);
 			}
 		}
-
-		Item.m_Rect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, m_Active ? 0.5f : 0.33f), IGraphics::CORNER_ALL, CornerRadius);
 	}
-	if(Ui()->HotItem() == pId && !m_ScrollRegion.Animating())
+
+	// 粘土外观：选中是一块柔和彩底，悬停只是很淡的提亮，都不画分隔线
+	if(Ui()->m_ClayControls)
 	{
-		Item.m_Rect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.33f), IGraphics::CORNER_ALL, CornerRadius);
+		UiClayListRow(Graphics(), Item.m_Rect, RowSelected, RowHovered, CornerRadius);
+	}
+	else
+	{
+		if(RowSelected)
+			Item.m_Rect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, m_Active ? 0.5f : 0.33f), IGraphics::CORNER_ALL, CornerRadius);
+		if(RowHovered)
+			Item.m_Rect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.33f), IGraphics::CORNER_ALL, CornerRadius);
 	}
 
 	return Item;

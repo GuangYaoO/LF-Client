@@ -12,7 +12,7 @@ class CSteam : public ISteam
 	HSteamPipe m_SteamPipe;
 	ISteamApps *m_pSteamApps;
 	ISteamFriends *m_pSteamFriends;
-	char m_aPlayerName[16];
+	char m_aPlayerName[16] = {};
 	bool m_GotConnectAddr;
 	NETADDR m_ConnectAddr;
 
@@ -25,7 +25,11 @@ public:
 		m_pSteamFriends = SteamAPI_SteamFriends_v017();
 
 		ReadLaunchCommandLine();
-		str_copy(m_aPlayerName, SteamAPI_ISteamFriends_GetPersonaName(m_pSteamFriends));
+		// Steam 偶尔会返回非 UTF-8 的昵称（例如 ANSI 编码的单个高位字节 0xAF），
+		// 直接拿去设窗口标题会触发 windows_utf8_to_wide 的断言。这里先校验再用。
+		const char *pPersonaName = SteamAPI_ISteamFriends_GetPersonaName(m_pSteamFriends);
+		if(pPersonaName && str_utf8_check(pPersonaName))
+			str_copy(m_aPlayerName, pPersonaName);
 	}
 	~CSteam() override
 	{

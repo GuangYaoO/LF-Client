@@ -1,6 +1,7 @@
 /* (c) Magnus Auvinen. See licence.txt in the root of the distribution for more information. */
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
 #include "ui_scrollregion.h"
+#include "components/ui_clay_controls.h"
 
 #include <base/vmath.h>
 
@@ -219,7 +220,8 @@ void CScrollRegion::DrawBackground(const CUIRect &ScrollbarBg)
 		if(m_Params.m_RailBgColor.a > 0.0f)
 		{
 			float Rounding = m_Params.m_ScrollHorizontal ? m_RailRect.h / 2.0f : m_RailRect.w / 2.0f;
-			m_RailRect.Draw(m_Params.m_RailBgColor, IGraphics::CORNER_ALL, Rounding);
+			// 粘土：轨道压成一条很淡的暗胶囊，不跟着各页自己的 rail 色走
+			m_RailRect.Draw(Ui()->m_ClayControls ? ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f) : m_Params.m_RailBgColor, IGraphics::CORNER_ALL, Rounding);
 		}
 	}
 	if(m_Params.m_ClipBgColor.a > 0.0f)
@@ -339,5 +341,14 @@ void CScrollRegion::DoSlider()
 	m_ContentScrollOffset = -m_ScrollPos;
 
 	const float Rounding = m_Params.m_ScrollHorizontal ? Slider.h / 2.0f : Slider.w / 2.0f;
-	Slider.Draw(m_Params.SliderColor(Ui()->CheckActiveItem(pId), Ui()->HotItem() == pId), IGraphics::CORNER_ALL, Rounding);
+	if(Ui()->m_ClayControls)
+	{
+		const bool SliderHot = Ui()->HotItem() == pId;
+			Slider.Draw(Ui()->m_ClayControls ? UiClayHandle(SliderHot ? 0.88f : 0.64f, SliderHot) : ColorRGBA(0.82f, 0.87f, 0.98f, SliderHot ? 0.88f : 0.64f), IGraphics::CORNER_ALL, Rounding);
+		UiClayButton(Ui()->Graphics(), Slider, Rounding, SliderHot);
+	}
+	else
+	{
+		Slider.Draw(m_Params.SliderColor(Ui()->CheckActiveItem(pId), Ui()->HotItem() == pId), IGraphics::CORNER_ALL, Rounding);
+	}
 }

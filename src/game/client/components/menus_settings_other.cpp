@@ -503,7 +503,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 	// ---- 卡片：自动化 · 锤击复制 ----
 	{
-		const float HammerHeight = (5.0f + 20.0f) * 2.0f;
+		const float HammerHeight = 5.0f + 20.0f;
 		DrawCard("复制", HammerHeight, [&](CUIRect Content) {
 			CUIRect Row;
 			Content.HSplitTop(5.0f, nullptr, &Content);
@@ -511,8 +511,6 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(DoButton_CheckBox(&g_Config.m_ClAutoSkinCopy, "锤击别人时复制他的皮肤", g_Config.m_ClAutoSkinCopy, &Row))
 				g_Config.m_ClAutoSkinCopy ^= 1;
 
-			Content.HSplitTop(5.0f, nullptr, &Content);
-			Content.HSplitTop(20.0f, &Row, &Content);
 		});
 	}
 
@@ -1411,6 +1409,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
+			{"20.6.6", {"新增快捷饼：按住快捷饼键打开圆盘，可装配常用动作并拖拽换位、拖出清空", "新增智能钩：按范围和角度选择无遮挡目标，支持锁定、上半圆和 KOG 冻结筛选", "自动切锤升级：按真实命中范围选目标、武器保护名单与预切；新增观战者名单", "新增六套界面主题色、标准键盘与鼠标图；网易云官方双语歌词与切换过渡"}},
 			{"20.6.5", {"设置页换粘土质感：卡片、通栏、弹窗、分类标签、按钮统一四边柔光与顶亮底暗", "记分板同套粘土：主面板、旁观者、键位帽与顶部柔光带，选中行与悬停行改为实体高亮", "按 Tab 开关记分板加滑入滑出过渡", "修记分板面板沿对角线撕出暗缝：四边形顶点纹理坐标改为顺时针顺序"}},
 			{"20.6.4", {"修胶囊贴图底色被乘成黑：有色胶囊（按钮玻璃高光、歌词胶囊）现在显示真实颜色", "封面外圈与播放键加光斑辉光：加法叠一层柔光，不走离屏后处理，开销可忽略", "歌词随开关从中间摊开、消失时向两侧收拢；收起动画不再先出框后出进度条", "退出或重启音乐软件后，歌词与辉光按时收起，不再残留在屏幕上"}},
 			{"20.6.3", {"呼吸光晕改为按当前范围实时烘焙，修范围拉小时光晕被压成一条矩形", "修岛体 1px 高光描边被画成半透明黑，大范围时两侧出现一道暗线", "「呼吸灯强度」改名「呼吸灯范围」：只改光晕厚度，不改亮度"}},

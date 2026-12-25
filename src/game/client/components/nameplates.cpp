@@ -54,6 +54,8 @@ public:
 
 static constexpr float DEFAULT_PADDING = 5.0f;
 
+class CNamePlatePartIcon;
+
 class CNamePlatePart
 {
 protected:
@@ -68,6 +70,7 @@ public:
 	virtual void Update(CGameClient &This, const CNamePlateData &Data) {}
 	virtual void Reset(CGameClient &This) {}
 	virtual void Render(CGameClient &This, vec2 Pos) const {}
+	virtual const CNamePlatePartIcon *AsIcon() const { return nullptr; }
 	vec2 Size() const { return m_Size; }
 	vec2 Padding() const { return m_Padding; }
 	bool NewLine() const { return m_NewLine; }
@@ -95,7 +98,12 @@ protected:
 public:
 	void Update(CGameClient &This, const CNamePlateData &Data) override
 	{
-		if(!UpdateNeeded(This, Data) && m_TextContainerIndex.Valid())
+		const bool NeedsUpdate = UpdateNeeded(This, Data);
+		// UpdateNeeded 也会刷新颜色和可见性。隐藏的部件既不用重建文字容器，
+		// 也不该在第一次出现前就先占一个容器；重新显示时下面的逻辑会按需重建。
+		if(!NeedsUpdate && (!m_Visible || m_TextContainerIndex.Valid()))
+			return;
+		if(!m_Visible)
 			return;
 
 		// Set flags
@@ -157,6 +165,10 @@ protected:
 		CNamePlatePart(This) {}
 
 public:
+	const CNamePlatePartIcon *AsIcon() const override { return this; }
+	IGraphics::CTextureHandle Texture() const { return m_Texture; }
+	ColorRGBA Color() const { return m_Color; }
+	float Rotation() const { return m_Rotation; }
 	void Render(CGameClient &This, vec2 Pos) const override
 	{
 		IGraphics::CQuadItem QuadItem(Pos.x - Size().x / 2.0f, Pos.y - Size().y / 2.0f, Size().x, Size().y);
@@ -487,18 +499,59 @@ private:
 		const PartsVector::iterator &Start, const PartsVector::iterator &End)
 	{
 		Pos.x -= Size.x / 2.0f;
+		struct CBatchedIcon
+		{
+			const CNamePlatePartIcon *m_pPart;
+			vec2 m_Pos;
+		};
+		CBatchedIcon aIcons[8];
+		int NumIcons = 0;
+		auto FlushIcons = [&]() {
+			if(NumIcons == 0)
+				return;
+			IGraphics *pGraphics = This.Graphics();
+			// 方向图标共用同一张贴图，一帧一个名字牌只开一次 Quads 批次。
+			pGraphics->TextureSet(aIcons[0].m_pPart->Texture());
+			pGraphics->QuadsBegin();
+			for(int i = 0; i < NumIcons; i++)
+			{
+				const CNamePlatePartIcon *pIcon = aIcons[i].m_pPart;
+				const vec2 IconPos = aIcons[i].m_Pos;
+				pGraphics->SetColor(pIcon->Color());
+				pGraphics->QuadsSetRotation(pIcon->Rotation());
+				const IGraphics::CQuadItem QuadItem(IconPos.x - pIcon->Size().x / 2.0f, IconPos.y - pIcon->Size().y / 2.0f, pIcon->Size().x, pIcon->Size().y);
+				pGraphics->QuadsDrawTL(&QuadItem, 1);
+			}
+			pGraphics->QuadsEnd();
+			pGraphics->QuadsSetRotation(0.0f);
+			NumIcons = 0;
+		};
 		for(auto PartIt = Start; PartIt != End; ++PartIt)
 		{
 			const CNamePlatePart &Part = **PartIt;
 			if(Part.Visible())
 			{
-				Part.Render(This, vec2(
-							  Pos.x + (Part.Padding().x + Part.Size().x) / 2.0f,
-							  Pos.y - std::max(Size.y, Part.Padding().y + Part.Size().y) / 2.0f));
+				const vec2 PartPos(
+					Pos.x + (Part.Padding().x + Part.Size().x) / 2.0f,
+					Pos.y - std::max(Size.y, Part.Padding().y + Part.Size().y) / 2.0f);
+				const CNamePlatePartIcon *pIcon = Part.AsIcon();
+				if(pIcon && NumIcons < (int)(sizeof(aIcons) / sizeof(aIcons[0])) &&
+					(NumIcons == 0 || aIcons[0].m_pPart->Texture().Id() == pIcon->Texture().Id()))
+				{
+					aIcons[NumIcons].m_pPart = pIcon;
+					aIcons[NumIcons].m_Pos = PartPos;
+					NumIcons++;
+				}
+				else
+				{
+					FlushIcons();
+					Part.Render(This, PartPos);
+				}
 			}
 			if(Part.Visible() || Part.ShiftOnInvis())
 				Pos.x += Part.Size().x + Part.Padding().x;
 		}
+		FlushIcons();
 	}
 	template<typename PartType, typename... ArgsType>
 	void AddPart(CGameClient &This, ArgsType &&...Args)

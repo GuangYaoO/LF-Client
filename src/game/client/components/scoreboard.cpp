@@ -29,7 +29,10 @@
 static constexpr float MARGIN = 10.0f;
 static constexpr const char *SCOREBOARD_CURSOR_BIND_NAME = "toggle_scoreboard_cursor";
 static constexpr float ROUNDING = 7.5f;
-static constexpr ColorRGBA BACKGROUND_COLOR(0.11f, 0.135f, 0.19f, 0.78f);
+static ColorRGBA ScoreboardBackgroundColor()
+{
+	return UiClayBase(0.78f);
+}
 
 static constexpr float POPUP_WIDTH = 110.0f;
 
@@ -302,7 +305,7 @@ void CScoreboard::RenderTitleBar(CUIRect TitleBar, int Team, const char *pTitle)
 
 void CScoreboard::RenderGoals(CUIRect Goals)
 {
-	Goals.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	Goals.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_ALL, ROUNDING);
 	UiClayPanel(Graphics(), Goals, ROUNDING);
 	Goals.VMargin(5.0f, &Goals);
 
@@ -331,7 +334,7 @@ void CScoreboard::RenderGoals(CUIRect Goals)
 
 void CScoreboard::RenderSpectators(CUIRect Spectators)
 {
-	Spectators.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	Spectators.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_ALL, ROUNDING);
 	UiClayPanel(Graphics(), Spectators, ROUNDING);
 	constexpr float SpectatorCut = 5.0f;
 	Spectators.Margin(SpectatorCut, &Spectators);
@@ -935,7 +938,7 @@ void CScoreboard::RenderMouseHint(CUIRect MouseHint)
 
 	// content-sized pill, top center in the available space
 	CUIRect Pill = {MouseHint.x + (MouseHint.w - PillWidth) / 2.0f, MouseHint.y, PillWidth, PillHeight};
-	Pill.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+	Pill.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_ALL, ROUNDING);
 	UiClayPanel(Graphics(), Pill, ROUNDING);
 
 	CUIRect Content = Pill;
@@ -1114,8 +1117,8 @@ void CScoreboard::OnRender()
 
 		RedTitle.Draw(TEAM_RED_TITLE_COLOR.WithAlpha(0.5f), IGraphics::CORNER_T, ROUNDING);
 		BlueTitle.Draw(TEAM_BLUE_TITLE_COLOR.WithAlpha(0.5f), IGraphics::CORNER_T, ROUNDING);
-		RedScoreboard.Draw(BACKGROUND_COLOR, IGraphics::CORNER_B, ROUNDING);
-		BlueScoreboard.Draw(BACKGROUND_COLOR, IGraphics::CORNER_B, ROUNDING);
+		RedScoreboard.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_B, ROUNDING);
+		BlueScoreboard.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_B, ROUNDING);
 
 		RenderTitleBar(RedTitle, TEAM_RED, pRedTeamName == nullptr ? Localize("Red team") : pRedTeamName);
 		RenderTitleBar(BlueTitle, TEAM_BLUE, pBlueTeamName == nullptr ? Localize("Blue team") : pBlueTeamName);
@@ -1141,7 +1144,7 @@ void CScoreboard::OnRender()
 	}
 	else
 	{
-		Scoreboard.Draw(BACKGROUND_COLOR, IGraphics::CORNER_ALL, ROUNDING);
+		Scoreboard.Draw(ScoreboardBackgroundColor(), IGraphics::CORNER_ALL, ROUNDING);
 		UiClayPanel(Graphics(), Scoreboard, ROUNDING);
 
 		const char *pTitle;

@@ -14,6 +14,7 @@ struct SLyricLine
 {
 	int m_TimeMs;
 	char m_aText[256];
+	char m_aTrans[256]; // 官方译文（没有就是空）；显示为紧贴原文下方的小字
 };
 
 /**
@@ -28,6 +29,9 @@ void MusicIslandNotifySwap(const char *pFromName, int Seconds);
 
 /** 对方 /cancelswap 取消了换位请求：收起倒计时胶囊，改弹一条「已取消」提示。 */
 void MusicIslandNotifySwapCancel(const char *pFromName);
+
+/** 自动化功能或快捷饼切换开关后：屏幕左侧弹一条「功能名 已开启 / 已关闭」的小胶囊。 */
+void MusicIslandNotifyFeatureToggle(const char *pLabel, bool On);
 
 /** 自动化：锤击命中事件（位置），用于复制皮肤/名字与「被锤击」表情。 */
 void MusicIslandOnHammerHit(class CGameClient *pClient, float X, float Y);

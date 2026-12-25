@@ -17,19 +17,6 @@
 // 灵动岛音乐播放器展开时冻结游戏输入（hud.cpp 定义）
 extern bool g_MusicPlayerActive;
 
-// 自动切锤的临时诊断日志（排查完可以整段删掉）
-static void AutoHammerLog(const char *pFormat, int A = 0, int B = 0, int C = 0, int D = 0)
-{
-	IOHANDLE File = io_open("D:/a/hammer_dbg.txt", IOFLAG_APPEND);
-	if(!File)
-		return;
-	char aBuf[128];
-	std::snprintf(aBuf, sizeof(aBuf), pFormat, A, B, C, D);
-	io_write(File, aBuf, (int)std::strlen(aBuf));
-	io_write_newline(File);
-	io_close(File);
-}
-
 #include <generated/protocol.h>
 
 #include <game/client/components/camera.h>
@@ -112,57 +99,94 @@ static void ResetAutoHammerSwitch()
 	s_AutoHammerHoldFire = false;
 }
 
-// 自动切锤的「附近有没有人」判定半径，单位是世界坐标（32 = 1 格）
-// 0 表示不看距离，附近有人就切（实际就是整张图都算）
-static bool AutoHammerSomeoneNearby(const CGameClient *pGameClient, int *pFoundId, int *pFoundDist)
+// 观察者会直接用输入里的 TargetX/Y 画被观察者的鼠标指针，并不是只取方向。
+// 自动功能改写瞄准方向时保留玩家真实的鼠标距离，避免把别人的指针甩到屏幕外；
+// 鼠标贴得很近时保底一个很小的距离，保证整数目标向量仍有足够的角分辨率。
+static constexpr float AUTO_AIM_MIN_ENCODE_DISTANCE = 64.0f;
+
+static float AutoAimEncodeDistance(const vec2 &Aim)
 {
-	*pFoundId = -1;
-	*pFoundDist = -1;
+	return std::max(length(Aim), AUTO_AIM_MIN_ENCODE_DISTANCE);
+}
 
+static vec2 AutoAimQuantizedVector(const vec2 &Direction, float Distance)
+{
+	return vec2((float)std::lround(Direction.x * Distance), (float)std::lround(Direction.y * Distance));
+}
+
+// 自动切锤目标：不只看附近有没有人，而是按真实锤击判定区域找一个确实能锤到的目标。
+// 锤子命中区：肩膀前方 0.75 身位为圆心、1.5 身位为半径（含对方 1 身位挨打半径）。
+// 优先少转动准星：当前朝向下可直接命中的目标优先，其次选择离当前准星角度最小的目标。
+static int AutoHammerFindTarget(const CGameClient *pGameClient, const vec2 &Origin, const vec2 &Aim, int *pAimX, int *pAimY)
+{
 	const int LocalId = pGameClient->m_Snap.m_LocalClientId;
-	const bool MySolo = LocalId >= 0 && LocalId < MAX_CLIENTS && pGameClient->m_aClients[LocalId].m_Solo;
+	if(LocalId < 0 || LocalId >= MAX_CLIENTS)
+		return -1;
 	// 自己在 solo 区域里：这块地方只有自己，外面的人打不到、也看不见，一律不算
-	if(MySolo)
-		return false;
+	if(pGameClient->m_aClients[LocalId].m_Solo)
+		return -1;
 
-	if(g_Config.m_ClAutoSwitchHammerRange <= 0)
-	{
-		// 0 = 不限距离
-		for(int i = 0; i < MAX_CLIENTS; i++)
-		{
-			if(i == LocalId)
-				continue;
-			const auto &Client = pGameClient->m_aClients[i];
-			if(!Client.m_Active || Client.m_Solo != MySolo)
-				continue;
-			*pFoundId = i;
-			*pFoundDist = 0;
-			return true;
-		}
-		return false;
-	}
-
+	const float AimLen = length(Aim);
+	const vec2 AimDir = AimLen > 0.001f ? Aim / AimLen : vec2(1.0f, 0.0f);
+	const float EncodeDistance = AutoAimEncodeDistance(Aim);
 	const float Range = (float)g_Config.m_ClAutoSwitchHammerRange;
-	const vec2 MePos = pGameClient->m_LocalCharacterPos;
+	const float BodySize = CCharacterCore::PhysicalSize();
+	const float SwingOffset = BodySize * 0.75f;
+	const float HitRadius = BodySize * 1.5f; // 锤击半径 0.5R + 目标受击半径 R
+	int Best = -1;
+	int BestAimX = 0;
+	int BestAimY = 0;
+	float BestAngle = 1000.0f;
+	float BestDist = 1000000.0f;
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		if(i == LocalId)
 			continue;
 		const auto &Client = pGameClient->m_aClients[i];
-		if(!Client.m_Active)
+		if(!Client.m_Active || Client.m_Spec)
 			continue;
-		// 对方在 solo 区域里（和你不在同一块地方）：隔着一层，锤不到
-		if(Client.m_Solo != MySolo)
+		if(Client.m_Solo != pGameClient->m_aClients[LocalId].m_Solo)
 			continue;
-		const float Dist = distance(Client.m_RenderPos, MePos);
-		if(Dist <= Range)
+		// 同队不会互相造成锤击，不能把队友当目标浪费这一锤
+		if(!pGameClient->m_Teams.CanCollide(LocalId, i))
+			continue;
+		// 优先用预测世界里本 tick 的真实位置；不存在时退回渲染位置
+		vec2 TargetPos = Client.m_RenderPos;
+		const CCharacterCore *pTargetCore = pGameClient->m_PredictedWorld.m_Core.m_apCharacters[i];
+		if(pTargetCore && length(pTargetCore->m_Pos) > 1.0f)
+			TargetPos = pTargetCore->m_Pos;
+		const vec2 Rel = TargetPos - Origin;
+		const float Dist = length(Rel);
+		if(Range > 0.0f && Dist > Range + 0.001f)
+			continue;
+		// 朝目标瞄准；如果已经重叠，保留当前朝向（任意方向都能挥中）
+		vec2 ToTarget = Dist > 0.001f ? Rel / Dist : AimDir;
+		// 与真实输入同精度量化，避免预览能锤到、实发输入却差一点。
+		// 长度沿用真实鼠标距离，只转方向，不把观察者视角里的指针放大甩飞。
+		const vec2 EncodedAim = AutoAimQuantizedVector(ToTarget, EncodeDistance);
+		const int AimX = (int)std::lround(EncodedAim.x);
+		const int AimY = (int)std::lround(EncodedAim.y);
+		const vec2 HitDir = normalize(EncodedAim);
+		if(distance(TargetPos, Origin + HitDir * SwingOffset) >= HitRadius)
+			continue;
+		// 当前瞄法已能打中时，不需要把准星往目标中心挪；否则选需要转向最少的目标。
+		const bool AlreadyHit = distance(TargetPos, Origin + AimDir * SwingOffset) < HitRadius;
+		const float Angle = AlreadyHit ? 0.0f : std::atan2(std::fabs(AimDir.x * HitDir.y - AimDir.y * HitDir.x), dot(AimDir, HitDir));
+		if(Best < 0 || Angle < BestAngle - 0.00001f || (std::abs(Angle - BestAngle) <= 0.00001f && Dist < BestDist))
 		{
-			*pFoundId = i;
-			*pFoundDist = (int)Dist;
-			return true;
+			Best = i;
+			BestAimX = AimX;
+			BestAimY = AimY;
+			BestAngle = Angle;
+			BestDist = Dist;
 		}
 	}
-	return false;
+	if(Best >= 0 && pAimX && pAimY)
+	{
+		*pAimX = BestAimX;
+		*pAimY = BestAimY;
+	}
+	return Best;
 }
 
 // 自动切锤：手里拿着别的武器按左键 -> 切到锤子锤一下，再切回原来那把武器。
@@ -178,6 +202,10 @@ static bool AutoHammerSomeoneNearby(const CGameClient *pGameClient, int *pFoundI
 //   第 2 tick：仍然请求切锤 + 开火 -> 服务器在这 tick 才把锤子换上，同一 tick 就把这一锤挥出去
 //   之后若干 tick：请求回切原武器，前两 tick 压着开火，避免枪刚到手就走火
 // 全程用固定 tick 计数收尾，所以连点也不会因为状态判断漏掉"回切"这一步。
+//
+// 可选「提前架锤」：目标已经进入真实锤击范围、手指还没按开火时，先把锤子切到手上。
+// 等快照确认手上确实是锤子后，玩家按下的同一 tick 就能直接挥锤，省掉上面的第 1 tick。
+// 这不是加速外挂——目标离开范围/不再可锤时会自动切回原武器，且拿刀的优先级不受影响。
 static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput *pInput, bool FireKeyDown, int SnapWeapon, int PredWeapon, int LastFire)
 {
 	(void)PredWeapon; // 走固定 tick 排程后不再需要预测武器的回报
@@ -200,7 +228,6 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 	if(s_AutoHammerState != 0 && RawWant != 0 && RawWant != s_AutoHammerWrittenWant)
 	{
 		// 玩家自己按了数字键切武器：立刻让路
-		AutoHammerLog("user weapon %d cancel", RawWant - 1, 0);
 		ResetAutoHammerSwitch();
 		return false;
 	}
@@ -213,15 +240,57 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 
 	if(State == 0)
 	{
-		int FoundId = -1;
-		int FoundDist = -1;
-		const bool SomeoneNearby = AutoHammerSomeoneNearby(pGameClient, &FoundId, &FoundDist);
-		if(UserFire && !s_AutoHammerBlockRearm && SnapWeapon != WEAPON_HAMMER && SnapWeapon != WEAPON_NINJA && SomeoneNearby)
+		const vec2 Aim((float)pInput->m_TargetX, (float)pInput->m_TargetY);
+		const int FoundId = AutoHammerFindTarget(pGameClient, pGameClient->m_LocalCharacterPos, Aim, nullptr, nullptr);
+		// 保护名单：手持勾选的武器时完全不介入。先把可能残留的状态机清掉，
+		// 否则上一轮停在 1/2/3 时玩家切到受保护武器，人会被卡在锤子上。
+		const bool Guarded = g_Config.m_ClAutoHammerGuard && SnapWeapon >= 0 && SnapWeapon < NUM_WEAPONS && (g_Config.m_ClAutoHammerGuardWeapons & (1 << SnapWeapon)) != 0;
+		if(Guarded)
+		{
+			ResetAutoHammerSwitch();
+		}
+		else if(UserFire && !s_AutoHammerBlockRearm && SnapWeapon != WEAPON_HAMMER && SnapWeapon != WEAPON_NINJA && FoundId >= 0)
 		{
 			s_AutoHammerRestoreWeapon = SnapWeapon;
 			s_AutoHammerState = 1;
 			s_AutoHammerWaitTicks = 0;
-			AutoHammerLog("arm restore=%d near_id=%d dist=%d", s_AutoHammerRestoreWeapon, FoundId, FoundDist);
+		}
+		else if(!UserFire && g_Config.m_ClAutoSwitchHammerPrearm && !s_AutoHammerBlockRearm && s_AutoHammerRestoreGuard <= 0 &&
+			SnapWeapon != WEAPON_HAMMER && SnapWeapon != WEAPON_NINJA && FoundId >= 0)
+		{
+			// 提前架锤：还没开火，但目标就在真实锤击范围里。先把锤子拿到手上，
+			// 下一 tick 玩家一按开火就可以直接出锤，不再经历「先请求切锤」的一 tick 延迟。
+			s_AutoHammerRestoreWeapon = SnapWeapon;
+			s_AutoHammerState = 5;
+			s_AutoHammerWaitTicks = 0;
+		}
+	}
+	else if(State == 5)
+	{
+		// 已经预切锤。只要目标还够得着且没切换保护武器，就继续拿锤等玩家点击。
+		const int FoundId = AutoHammerFindTarget(pGameClient, pGameClient->m_LocalCharacterPos, vec2((float)pInput->m_TargetX, (float)pInput->m_TargetY), nullptr, nullptr);
+		const bool Guarded = g_Config.m_ClAutoHammerGuard && SnapWeapon >= 0 && SnapWeapon < NUM_WEAPONS && (g_Config.m_ClAutoHammerGuardWeapons & (1 << SnapWeapon)) != 0;
+		if(!g_Config.m_ClAutoSwitchHammerPrearm || Guarded || FoundId < 0)
+		{
+			// 目标离开真实锤击范围（或玩家手动拿了受保护武器）：切回原武器。
+			s_AutoHammerState = 3;
+			s_AutoHammerWaitTicks = 0;
+			s_AutoHammerHoldFire = false;
+		}
+		else if(UserFire && !s_AutoHammerBlockRearm)
+		{
+			if(SnapWeapon == WEAPON_HAMMER)
+			{
+				// 提前架好的锤子已经在手上：按下开火的同一 tick 直接挥，零额外切枪等待。
+				s_AutoHammerState = 2;
+				s_AutoHammerWaitTicks = 0;
+			}
+			else
+			{
+				// 快照还没确认切到锤子（刚进入预切的第一 tick）：老老实实走一次切枪请求，避免用原武器走火。
+				s_AutoHammerState = 1;
+				s_AutoHammerWaitTicks = 0;
+			}
 		}
 	}
 	else if(State == 3)
@@ -247,6 +316,27 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		// 快照已确认手上是锤子，这一 tick 才给开火沿 -> 这一锤真正挥出去
 		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
 		pInput->m_Fire = FireClickFrom(LastFire);
+		// 挥锤前最后一刻按当前身位重新选择目标并校正准星，目标移动/消失都不会空挥或锤偏。
+		{
+			int AimX = pInput->m_TargetX;
+			int AimY = pInput->m_TargetY;
+			const vec2 Aim((float)pInput->m_TargetX, (float)pInput->m_TargetY);
+			if(AutoHammerFindTarget(pGameClient, pGameClient->m_LocalCharacterPos, Aim, &AimX, &AimY) >= 0)
+			{
+				pInput->m_TargetX = AimX;
+				pInput->m_TargetY = AimY;
+			}
+			else
+			{
+				// 目标已经离开锤击范围：这一下不挥，直接进入回切，别浪费开火沿
+				pInput->m_Fire = FireSilentFrom(LastFire);
+			}
+		}
+		break;
+	case 5:
+		// 提前架锤阶段：只请求拿锤，绝不发开火沿。玩家什么时候点击，什么时候才发火。
+		pInput->m_WantedWeapon = WEAPON_HAMMER + 1;
+		pInput->m_Fire = FireSilentFrom(LastFire);
 		break;
 	case 3:
 		if(s_AutoHammerRestoreWeapon >= 0)
@@ -316,7 +406,6 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 			// 服务器已经换上锤子（或 1 tick 兜底已到）：下一 tick 才发开火沿
 			s_AutoHammerState = 2;
 			s_AutoHammerWaitTicks = 0;
-			AutoHammerLog("hammer ready, swing next", 0, 0);
 		}
 		else if(s_AutoHammerWaitTicks > 10)
 		{
@@ -325,7 +414,6 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 			s_AutoHammerWaitTicks = 0;
 			s_AutoHammerBlockRearm = UserFire;
 			s_AutoHammerHoldFire = false;
-			AutoHammerLog("switch timeout cur=%d", SnapWeapon, 0);
 		}
 	}
 	else if(EmitState == 2)
@@ -335,7 +423,6 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		s_AutoHammerWaitTicks = 0;
 		s_AutoHammerBlockRearm = UserFire;
 		s_AutoHammerHoldFire = UserFire;
-		AutoHammerLog("swing sent restore=%d", s_AutoHammerRestoreWeapon, 0);
 	}
 	else if(EmitState == 3)
 	{
@@ -346,7 +433,6 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		// 回枪也一样：请求连发 5 tick 服务器必定已经换回来，不再干等快照（白等一个 RTT）
 		if((BackOnRestore && s_AutoHammerWaitTicks >= 2) || s_AutoHammerWaitTicks >= 4)
 		{
-			AutoHammerLog("restore done cur=%d want=%d", SnapWeapon, s_AutoHammerRestoreWeapon);
 			if(s_AutoHammerRestoreWeapon >= 0)
 				s_AutoHammerLastRestore = s_AutoHammerRestoreWeapon;
 			s_AutoHammerRestoreGuard = 15;
@@ -356,8 +442,18 @@ static bool ApplyAutoHammerSwitch(CGameClient *pGameClient, CNetObj_PlayerInput 
 		else if(s_AutoHammerWaitTicks > 40)
 		{
 			// 一直回不去：继续每 tick 请求，只把等待计数降下来别无限涨
-			AutoHammerLog("restore slow cur=%d want=%d", SnapWeapon, s_AutoHammerRestoreWeapon);
 			s_AutoHammerWaitTicks = 10;
+		}
+	}
+	else if(EmitState == 5)
+	{
+		s_AutoHammerWaitTicks++;
+		// 提前架锤迟迟没切过去（例如被电/冻住、服务器没收到请求）：别一直举个请求不放，切回原武器。
+		if(s_AutoHammerWaitTicks > 10 && SnapWeapon != WEAPON_HAMMER)
+		{
+			s_AutoHammerState = 3;
+			s_AutoHammerWaitTicks = 0;
+			s_AutoHammerHoldFire = false;
 		}
 	}
 
@@ -386,6 +482,7 @@ void CControls::OnReset()
 	m_LastSendTime = 0;
 
 	ResetAutoHammerSwitch();
+	ResetAutoHook();
 }
 
 void CControls::ResetInput(int Dummy)
@@ -406,6 +503,7 @@ void CControls::OnPlayerDeath()
 {
 	std::fill(std::begin(m_aAmmoCount), std::end(m_aAmmoCount), 0);
 	ResetAutoHammerSwitch();
+	ResetAutoHook();
 }
 
 struct CInputState
@@ -936,6 +1034,370 @@ bool CControls::GetMirrorInput(CNetObj_PlayerInput *pInput)
 }
 
 
+// 智能钩的有效扇形范围。关闭“上半圆”时，把瞄准扇形裁到本地玩家下半圆（屏幕 y 向下，角度 0..pi）。
+// 返回 false 表示当前瞄准方向在上半圆、没有可选目标。
+static bool AutoHookConeSpan(float AimAngle, float HalfAngle, bool AllowUpperHalf, float &StartAngle, float &EndAngle)
+{
+	StartAngle = AimAngle - HalfAngle;
+	EndAngle = AimAngle + HalfAngle;
+	if(AllowUpperHalf)
+		return true;
+
+	const float TwoPi = 2.0f * pi;
+	const float Aim = std::fmod(AimAngle + TwoPi, TwoPi);
+	for(int Shift = -1; Shift <= 1; Shift++)
+	{
+		const float Start = std::max(0.0f, Aim - HalfAngle + Shift * TwoPi);
+		const float End = std::min(pi, Aim + HalfAngle + Shift * TwoPi);
+		if(End > Start)
+		{
+			StartAngle = Start;
+			EndAngle = End;
+			return true;
+		}
+	}
+	return false;
+}
+
+void CControls::ResetAutoHook()
+{
+	m_AutoHookTarget = -1;
+	m_AutoHookApplied = false;
+}
+
+static bool AutoHookRayTouchesPlayer(const vec2 &From, const vec2 &To, const vec2 &Target)
+{
+	const vec2 Segment = To - From;
+	const float LengthSq = dot(Segment, Segment);
+	const float T = LengthSq > 0.0001f ? std::clamp(dot(Target - From, Segment) / LengthSq, 0.0f, 1.0f) : 0.0f;
+	return distance(From + Segment * T, Target) < CCharacterCore::PhysicalSize() + 2.0f;
+}
+
+// 复刻真实钩子的飞行过程：沿瞄准方向前进，遇到 Hook 传送点后从出口继续飞；
+// 普通墙会挡下钩子，但在碰撞前已经扫到目标身位仍然算命中。
+static bool AutoHookRayReachesPlayer(CCollision *pCollision, const vec2 &From, const vec2 &Target, const vec2 &Dir, float HookLength, int Depth, int &Visited)
+{
+	if(Depth > 8 || ++Visited > 128 || HookLength <= 0.0f)
+		return false;
+
+	// 只检查到最近接近目标的位置再多一个身位；再往后与钩不钩得到这个目标无关。
+	const float Projection = dot(Target - From, Dir);
+	const float CheckLength = std::min(HookLength, std::max(0.0f, Projection + CCharacterCore::PhysicalSize() + 2.0f));
+	if(CheckLength <= 0.0f)
+		return false;
+
+	const vec2 End = From + Dir * CheckLength;
+	vec2 HitPos;
+	int TeleNr = 0;
+	const int Hit = pCollision->IntersectLineTeleHook(From, End, &HitPos, nullptr, &TeleNr);
+	if(Hit == 0)
+		return AutoHookRayTouchesPlayer(From, End, Target);
+	// 碰撞发生在玩家身位内时，真实钩子先勾到玩家，不再继续撞墙。
+	if(AutoHookRayTouchesPlayer(From, HitPos, Target))
+		return true;
+	if(Hit != TILE_TELEINHOOK || TeleNr <= 0)
+		return false;
+
+	// 真实钩子从传送出口沿原瞄准方向继续飞。任意一个可用出口能扫到目标就算可选。
+	const auto &vOuts = pCollision->TeleOuts(TeleNr - 1);
+	for(const vec2 &Out : vOuts)
+	{
+		const vec2 Next = Out + Dir * CCharacterCore::PhysicalSize() * 1.5f;
+		if(AutoHookRayReachesPlayer(pCollision, Next, Target, Dir, HookLength, Depth + 1, Visited))
+			return true;
+	}
+	return false;
+}
+
+bool CControls::AutoHookTargetValid(int Target, const vec2 &Origin, float Range, float EncodeDistance) const
+{
+	const int LocalId = GameClient()->m_Snap.m_LocalClientId;
+	if(LocalId < 0 || LocalId >= MAX_CLIENTS || Target < 0 || Target >= MAX_CLIENTS || Target == LocalId || Range <= 0.0f)
+		return false;
+	// 和自动切锤一样：自己在 solo 里看不到外面的人，别人在 solo 里也钩不到
+	const bool MySolo = GameClient()->m_aClients[LocalId].m_Solo;
+	if(MySolo)
+		return false;
+	const auto &Client = GameClient()->m_aClients[Target];
+	if(!Client.m_Active || Client.m_Spec || Client.m_Solo != MySolo)
+		return false;
+	// m_Active 只表示收到过 PlayerInfo，死亡等待重生/旁观者仍可能为 true，
+	// 但此时的 m_RenderPos 只是死亡前留下的旧坐标。必须要求本帧快照里角色真实存在，
+	// 否则会在阵亡位置留下一个看不见的“虚空锁”。
+	if(!GameClient()->m_Snap.m_aCharacters[Target].m_Active)
+		return false;
+	// KOG 模式：只帮扶已经落水（冻住）的 Tee，站在岸上的不抢方向。
+	// 判定和玩家指示器的「仅冻结玩家」一致：普通冻结、深冻、live freeze 都算。
+	if(g_Config.m_ClAutoHookKog && !Client.m_FreezeEnd && !Client.m_LiveFrozen && !Client.m_DeepFrozen)
+		return false;
+	const vec2 Rel = Client.m_RenderPos - Origin;
+	const float DistSq = length(Rel) * length(Rel);
+	// 可选限制：上半圆仍可被普通钩子瞄准，但不参与智能钩的自动选中/锁定。
+	if(!g_Config.m_ClAutoHookUpperHalf && Rel.y < 0.0f)
+		return false;
+	if(DistSq > Range * Range || DistSq < 0.0001f)
+		return false;
+
+	// 用和真实钩子相同的发射点、方向和碰撞/传送规则模拟这一钩能否够到目标。
+	// 钩子从身体外 1.5 倍身位处飞出，而不是从角色中心；遇到 Hook 传送点后从
+	// 出口沿原方向继续飞，所以透明墙/钩传送门另一侧的玩家依然可以选中。
+	CCollision *pCollision = Collision();
+	if(!pCollision || pCollision->GetWidth() <= 0 || pCollision->GetHeight() <= 0)
+		return false;
+	const float Dist = std::sqrt(DistSq);
+	const vec2 Dir = Rel / Dist;
+	const vec2 AimDir = normalize(AutoAimQuantizedVector(Dir, EncodeDistance));
+	const vec2 HookStart = Origin + AimDir * CCharacterCore::PhysicalSize() * 1.5f;
+	const float HookLength = GameClient()->m_aTuning[g_Config.m_ClDummy].m_HookLength;
+	int Visited = 0;
+	return AutoHookRayReachesPlayer(pCollision, HookStart, Client.m_RenderPos, AimDir, HookLength, 0, Visited);
+}
+
+// 对一个已经通过合法性检查的候选目标，算出“真正该往哪里钩”的点。
+// 优先使用预测世界的真实碰撞位置；目标在移动时求钩子与目标轨迹的拦截点。
+// 如果提前量或预测位置被墙挡住，则退回仍可到达的位置/当前位置，不让目标因此完全消失。
+static bool AutoHookAimReaches(CCollision *pCollision, const vec2 &Origin, const vec2 &Point, float HookLength, float EncodeDistance)
+{
+	const vec2 Rel = Point - Origin;
+	const float Len = length(Rel);
+	if(!pCollision || Len < 0.001f)
+		return false;
+	const vec2 Norm = Rel / Len;
+	const vec2 AimDir = normalize(AutoAimQuantizedVector(Norm, EncodeDistance));
+	int Visited = 0;
+	return AutoHookRayReachesPlayer(pCollision, Origin + AimDir * CCharacterCore::PhysicalSize() * 1.5f, Point, AimDir, HookLength, 0, Visited);
+}
+
+static bool AutoHookAimPoint(CGameClient *pGameClient, CCollision *pCollision, int Target, const vec2 &Origin, float HookLength, float EncodeDistance, vec2 &OutPoint, bool *pLeading = nullptr)
+{
+	if(pLeading)
+		*pLeading = false;
+	const vec2 RenderPos = pGameClient->m_aClients[Target].m_RenderPos;
+	const CCharacterCore *pTargetCore = pGameClient->m_PredictedWorld.m_Core.m_apCharacters[Target];
+
+	// 优先选择预测世界里的真实碰撞位置；它不可达或不存在时退回渲染位置。
+	vec2 BasePos = RenderPos;
+	if(pTargetCore && length(pTargetCore->m_Pos) > 1.0f && AutoHookAimReaches(pCollision, Origin, pTargetCore->m_Pos, HookLength, EncodeDistance))
+		BasePos = pTargetCore->m_Pos;
+	OutPoint = BasePos;
+
+	const float HookSpeed = pGameClient->m_aTuning[g_Config.m_ClDummy].m_HookFireSpeed;
+	if(!pTargetCore || !pCollision || HookSpeed <= 0.01f)
+		return length(OutPoint - Origin) > 0.001f;
+
+	const vec2 Velocity = pTargetCore->m_Vel;
+	const float Speed = length(Velocity);
+	// 高速位移（例如正被钩子拉着飞）不做直线外推，避免瞄到无效位置；仍直接瞄准真实位置。
+	if(Speed <= 0.01f || Speed >= HookSpeed * 0.9f)
+		return length(OutPoint - Origin) > 0.001f;
+
+	// 固定点迭代求 t = |目标当前位置 + 速度*t - 发射点| / 钩速。
+	const float MaxTime = HookLength / HookSpeed;
+	float Time = std::clamp(length(BasePos - Origin) / HookSpeed, 0.0f, MaxTime);
+	vec2 Future = BasePos;
+	for(int Iteration = 0; Iteration < 4; Iteration++)
+	{
+		Future = BasePos + Velocity * Time;
+		Time = std::clamp(length(Future - Origin) / HookSpeed, 0.0f, MaxTime);
+	}
+	Future = BasePos + Velocity * Time;
+	if(AutoHookAimReaches(pCollision, Origin, Future, HookLength, EncodeDistance))
+	{
+		OutPoint = Future;
+		if(pLeading)
+			*pLeading = true;
+	}
+	return length(OutPoint - Origin) > 0.001f;
+}
+
+int CControls::AutoHookFindTarget(const vec2 &Origin, const vec2 &Aim, float Range) const
+{
+	const int LocalId = GameClient()->m_Snap.m_LocalClientId;
+	const float AimLen = length(Aim);
+	if(LocalId < 0 || LocalId >= MAX_CLIENTS || Range <= 0.0f || AimLen < 0.001f)
+		return -1;
+
+	const vec2 AimDir = Aim / AimLen;
+	const float EncodeDistance = AutoAimEncodeDistance(Aim);
+	const float HalfAngle = std::clamp((float)g_Config.m_ClAutoHookAngle, 2.0f, 120.0f) * 0.5f * pi / 180.0f;
+	const float HitRadius = CCharacterCore::PhysicalSize() + 2.0f;
+	const float HookLength = GameClient()->m_aTuning[g_Config.m_ClDummy].m_HookLength;
+
+	int Best = -1;
+	float BestAngle = 1000.0f;
+	float BestAimDist = 1000000.0f;
+	float BestCurrentDist = 1000000.0f;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		if(i == LocalId)
+			continue;
+		const auto &Client = GameClient()->m_aClients[i];
+		if(!AutoHookTargetValid(i, Origin, Range, EncodeDistance))
+			continue;
+		const float CurrentDist = length(Client.m_RenderPos - Origin);
+		// 不只看目标“现在在哪”，而是看按当前速度预测的拦截点。若有多个候选，
+		// 优先选真正能把钩子甩到、且所需偏转最小的那个，避免选到只能擦边但来不及命中的目标。
+		vec2 AimPoint;
+		if(!AutoHookAimPoint(GameClient(), Collision(), i, Origin, HookLength, EncodeDistance, AimPoint))
+			continue;
+		const vec2 Rel = AimPoint - Origin;
+		const float Dist = length(Rel);
+		const vec2 ToTarget = Rel / Dist;
+		// 以 atan2 求夹角，目标较远时不经过 acos 在 0 附近的精度损失。
+		const float Angle = std::atan2(std::fabs(AimDir.x * ToTarget.y - AimDir.y * ToTarget.x), dot(AimDir, ToTarget));
+		// 以前只有目标中心进入扇形才算；现在扇形边缘擦到目标的身体也算。
+		// 半径为 R 的目标在距离 D 处张开的半角为 asin(R / D)，把它作为额外容差。
+		const float BodyPadding = Dist > HitRadius ? std::asin(std::min(1.0f, HitRadius / Dist)) : pi * 0.5f;
+		if(Angle > HalfAngle + BodyPadding)
+			continue;
+
+		const bool Better = g_Config.m_ClAutoHookAim == 0 ?
+					   (Angle < BestAngle - 0.00001f || (std::abs(Angle - BestAngle) <= 0.00001f && Dist < BestAimDist)) :
+					   (CurrentDist < BestCurrentDist - 0.001f || (std::abs(CurrentDist - BestCurrentDist) <= 0.001f && Angle < BestAngle));
+		if(!Better)
+			continue;
+		Best = i;
+		BestAngle = Angle;
+		BestAimDist = Dist;
+		BestCurrentDist = CurrentDist;
+	}
+	return Best;
+}
+
+void CControls::ApplyAutoHook(CNetObj_PlayerInput *pInput)
+{
+	const CCharacterCore &Core = GameClient()->m_PredictedChar;
+	const bool Alive = GameClient()->m_Snap.m_pLocalCharacter && length(Core.m_Pos) >= 1.0f;
+	if(!g_Config.m_ClAutoHook || !Alive)
+	{
+		ResetAutoHook();
+		return;
+	}
+
+	const vec2 Origin = Core.m_Pos;
+	const vec2 Aim((float)pInput->m_TargetX, (float)pInput->m_TargetY);
+	const float EncodeDistance = AutoAimEncodeDistance(Aim);
+	const float TuneLength = GameClient()->m_aTuning[g_Config.m_ClDummy].m_HookLength;
+	const float Range = g_Config.m_ClAutoHookRange > 0 ? (float)g_Config.m_ClAutoHookRange : TuneLength;
+
+	m_AutoHookOrigin = Origin;
+	m_AutoHookAim = Aim;
+	m_AutoHookRange = Range;
+	m_AutoHookApplied = false;
+
+	const bool RawHook = (pInput->m_Hook & 1) != 0;
+	if(!RawHook)
+	{
+		// 松开后清掉锁定目标和预览
+		ResetAutoHook();
+		return;
+	}
+
+	// 已经勾出去/收回中：不重算，也不改玩家原来的钩子输入
+	if(Core.m_HookState != HOOK_IDLE)
+		return;
+
+	// 锁定模式下按住期间一直使用第一次选中的目标；跟随模式每 tick 重新挑
+	if(m_AutoHookTarget >= 0 && !AutoHookTargetValid(m_AutoHookTarget, Origin, Range, EncodeDistance))
+		m_AutoHookTarget = -1;
+	if(!g_Config.m_ClAutoHookLock || m_AutoHookTarget < 0)
+		m_AutoHookTarget = AutoHookFindTarget(Origin, Aim, Range);
+	if(m_AutoHookTarget < 0)
+		return;
+
+	// 选择阶段和发射阶段共用同一套预测瞄准点，保证“预览选中的目标”和“实际改写方向”完全一致。
+	vec2 TargetPos;
+	if(!AutoHookAimPoint(GameClient(), Collision(), m_AutoHookTarget, Origin, TuneLength, EncodeDistance, TargetPos))
+		return;
+	const vec2 Dir = TargetPos - Origin;
+	const float Len = length(Dir);
+	if(Len < 0.001f)
+		return;
+	const vec2 Norm = Dir / Len;
+	// 只转方向，长度仍保持玩家真实的鼠标距离，和自动切锤使用同一套编码。
+	const vec2 EncodedAim = AutoAimQuantizedVector(Norm, EncodeDistance);
+	pInput->m_TargetX = (int)EncodedAim.x;
+	pInput->m_TargetY = (int)EncodedAim.y;
+	m_AutoHookApplied = true;
+}
+
+void CControls::RenderAutoHookOverlay()
+{
+	if(!g_Config.m_ClAutoHook || !g_Config.m_ClAutoHookShow || Client()->State() != IClient::STATE_ONLINE)
+		return;
+	if(!GameClient()->m_Snap.m_pLocalCharacter || length(GameClient()->m_PredictedChar.m_Pos) < 1.0f)
+		return;
+	if(m_AutoHookRange <= 0.0f || length(m_AutoHookAim) < 0.001f)
+		return;
+
+	const float Alpha = std::clamp((float)g_Config.m_ClAutoHookAlpha / 100.0f, 0.0f, 1.0f);
+	if(Alpha <= 0.0001f)
+		return;
+
+	const vec2 Origin = m_AutoHookOrigin;
+	const float AimAngle = std::atan2(m_AutoHookAim.y, m_AutoHookAim.x);
+	const float HalfAngle = std::clamp((float)g_Config.m_ClAutoHookAngle, 2.0f, 120.0f) * 0.5f * pi / 180.0f;
+	const float Range = m_AutoHookRange;
+	float StartAngle, EndAngle;
+	if(!AutoHookConeSpan(AimAngle, HalfAngle, g_Config.m_ClAutoHookUpperHalf != 0, StartAngle, EndAngle))
+		return;
+
+	std::vector<IGraphics::CFreeformItem> vQuads;
+	std::vector<IGraphics::CFreeformItem> vHighlight;
+	vQuads.reserve(64);
+	vHighlight.reserve(32);
+	auto AddLine = [&](std::vector<IGraphics::CFreeformItem> &vOut, const vec2 &From, const vec2 &To, float Width) {
+		vec2 Delta = To - From;
+		const float Len = length(Delta);
+		if(Len < 0.001f)
+			return;
+		const vec2 Dir = Delta / Len;
+		const vec2 Perp = vec2(Dir.y, -Dir.x) * (Width * 0.5f);
+		vOut.emplace_back(From - Perp, From + Perp, To + Perp, To - Perp);
+	};
+	auto AddArc = [&](std::vector<IGraphics::CFreeformItem> &vOut, const vec2 &Center, float Radius, float StartAngle, float EndAngle, int Segments, float Width) {
+		vec2 Prev = Center + vec2(std::cos(StartAngle), std::sin(StartAngle)) * Radius;
+		for(int i = 1; i <= Segments; i++)
+		{
+			const float Angle = StartAngle + (EndAngle - StartAngle) * (float)i / (float)Segments;
+			const vec2 Cur = Center + vec2(std::cos(Angle), std::sin(Angle)) * Radius;
+			AddLine(vOut, Prev, Cur, Width);
+			Prev = Cur;
+		}
+	};
+
+	// 两条从本地玩家出发的扇形边界，以及外沿的范围弧（只画实际参与智能钩的区域）
+	const float LineWidth = 1.5f;
+	const vec2 Edge0 = Origin + vec2(std::cos(StartAngle), std::sin(StartAngle)) * Range;
+	const vec2 Edge1 = Origin + vec2(std::cos(EndAngle), std::sin(EndAngle)) * Range;
+	AddLine(vQuads, Origin, Edge0, LineWidth);
+	AddLine(vQuads, Origin, Edge1, LineWidth);
+	AddArc(vQuads, Origin, Range, StartAngle, EndAngle, 28, LineWidth);
+
+	// 预览：没按钩时也把当前最合适的目标圈出来；按住后则用真正选中的目标
+	int Target = m_AutoHookTarget;
+	if(Target < 0)
+		Target = AutoHookFindTarget(Origin, m_AutoHookAim, Range);
+	if(Target >= 0 && Target < MAX_CLIENTS && GameClient()->m_aClients[Target].m_Active && !GameClient()->m_aClients[Target].m_Spec &&
+		GameClient()->m_Snap.m_aCharacters[Target].m_Active)
+	{
+		const vec2 TargetPos = GameClient()->m_aClients[Target].m_RenderPos;
+		AddLine(vHighlight, Origin, TargetPos, 2.4f);
+		AddArc(vHighlight, TargetPos, 18.0f, 0.0f, 2.0f * pi, 24, 1.8f);
+	}
+
+	Graphics()->TextureClear();
+	Graphics()->QuadsBegin();
+	Graphics()->SetColor(0.56f, 0.83f, 1.0f, Alpha);
+	Graphics()->QuadsDrawFreeform(vQuads.data(), vQuads.size());
+	if(!vHighlight.empty())
+	{
+		Graphics()->SetColor(0.50f, 1.0f, 0.72f, std::min(1.0f, Alpha * 1.8f));
+		Graphics()->QuadsDrawFreeform(vHighlight.data(), vHighlight.size());
+	}
+	Graphics()->QuadsEnd();
+	Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+}
 
 int CControls::SnapInput(int *pData)
 {
@@ -978,6 +1440,7 @@ int CControls::SnapInput(int *pData)
 	// we freeze the input if chat or menu is activated
 	if(!(m_aInputData[g_Config.m_ClDummy].m_PlayerFlags & PLAYERFLAG_PLAYING))
 	{
+		ResetAutoHook();
 		if(!GameClient()->m_GameInfo.m_BugDDRaceInput)
 			ResetInput(g_Config.m_ClDummy);
 
@@ -1141,6 +1604,7 @@ int CControls::SnapInput(int *pData)
 		}
 
 
+
 		// ---- 自动切锤 ----
 		const int SnapWeapon = GameClient()->m_Snap.m_pLocalCharacter ? GameClient()->m_Snap.m_pLocalCharacter->m_Weapon : -1;
 		const int PredWeapon = GameClient()->m_PredictedChar.m_ActiveWeapon;
@@ -1168,6 +1632,8 @@ int CControls::SnapInput(int *pData)
 		m_AutoHammerDbgState = s_AutoHammerState;
 		m_AutoHammerDbgHold = s_AutoHammerHoldFire ? 1 : 0;
 		m_AutoHammerDbgDown = g_AutoHammerFireDown[g_Config.m_ClDummy] ? 1 : 0;
+		// 智能钩：在所有输入修饰完成之后只改瞄准方向，不改位置/速度/钩子按键
+		ApplyAutoHook(&m_aInputData[g_Config.m_ClDummy]);
 		// check if we need to send input
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Direction != m_aLastData[g_Config.m_ClDummy].m_Direction;
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_Jump != m_aLastData[g_Config.m_ClDummy].m_Jump;
@@ -1178,6 +1644,7 @@ int CControls::SnapInput(int *pData)
 		Send = Send || m_aInputData[g_Config.m_ClDummy].m_PrevWeapon != m_aLastData[g_Config.m_ClDummy].m_PrevWeapon;
 		Send = Send || time_get() > m_LastSendTime + time_freq() / 25; // send at least 25 Hz
 		Send = Send || AutoHammerForcing; // 自动切锤期间保证每帧都把切枪请求带出去
+		Send = Send || m_AutoHookApplied;
 		// 镜像开着且这一帧拿到了输入：每 tick 都送出去，避免服务器还在用几帧前的旧输入
 		Send = Send || (g_Config.m_ClPlayerSyncMaster && g_Config.m_ClActionMirror && m_MirrorOk);
 		Send = Send || (GameClient()->m_Snap.m_pLocalCharacter && GameClient()->m_Snap.m_pLocalCharacter->m_Weapon == WEAPON_NINJA && (m_aInputData[g_Config.m_ClDummy].m_Direction || m_aInputData[g_Config.m_ClDummy].m_Jump || m_aInputData[g_Config.m_ClDummy].m_Hook));

@@ -334,9 +334,13 @@ MACRO_CONFIG_INT(ClDummyHammer, cl_dummy_hammer, 0, 0, 1, CFGFLAG_CLIENT | CFGFL
 MACRO_CONFIG_INT(ClDummyResetOnSwitch, cl_dummy_resetonswitch, 0, 0, 2, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Whether dummy or player should stop pressing keys when you switch (0 = off, 1 = dummy, 2 = player)")
 MACRO_CONFIG_INT(ClDummyRestoreWeapon, cl_dummy_restore_weapon, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Whether dummy should switch to last weapon after hammerfly")
 MACRO_CONFIG_INT(ClDummyCopyMoves, cl_dummy_copy_moves, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_INSENSITIVE, "Whether dummy should copy your moves")
-MACRO_CONFIG_INT(ClAutoSwitchHammer, cl_auto_switch_hammer, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Auto switch to hammer and hit with it when firing with another weapon, then switch back")
-MACRO_CONFIG_INT(ClAutoSwitchHammerRange, cl_auto_switch_hammer_range, 96, 0, 400, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Only auto switch to hammer when another player is within this distance (0 = always, 32 = 1 tile)")
+MACRO_CONFIG_INT(ClAutoSwitchHammer, cl_auto_switch_hammer, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Smart auto hammer: fire with another weapon, take a guaranteed aimed hammer swing at the best reachable enemy, then switch back")
+MACRO_CONFIG_INT(ClAutoSwitchHammerRange, cl_auto_switch_hammer_range, 96, 0, 400, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Max distance for a smart auto hammer target; it must still be inside the real hammer hit area (0 = no distance limit, 32 = 1 tile)")
+MACRO_CONFIG_INT(ClAutoSwitchHammerPrearm, cl_auto_switch_hammer_prearm, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Pre-arm the hammer while a reachable target is in range so the next click swings immediately (the hammer is held until the target leaves reach)")
 MACRO_CONFIG_INT(ClAutoKeyAutoHammer, cl_auto_switch_hammer_key, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle auto hammer switching on/off (0 = unbound)")
+// 自动切锤的武器保护名单：手持勾选的武器时，自动切锤完全不介入
+MACRO_CONFIG_INT(ClAutoHammerGuard, cl_auto_hammer_guard, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Weapons in the guard list disable auto hammer switching while held")
+MACRO_CONFIG_INT(ClAutoHammerGuardWeapons, cl_auto_hammer_guard_weapons, 62, 0, 63, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Bitmask of protected weapons (bit = weapon id, 62 = all except hammer)")
 // 玩家指示器：在屏幕边缘给屏幕外的玩家画一个指示点
 MACRO_CONFIG_INT(ClPlayerIndicator, cl_player_indicator, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show an indicator at the screen edge for players that are off screen")
 MACRO_CONFIG_INT(ClPlayerIndicatorHideInScreen, cl_player_indicator_hide_in_screen, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hide the indicator while the player is visible on screen")
@@ -353,6 +357,35 @@ MACRO_CONFIG_INT(ClPlayerIndicatorDistanceOffset, cl_player_indicator_distance_o
 MACRO_CONFIG_COL(ClPlayerIndicatorColorAlive, cl_player_indicator_color_alive, 4278190335, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for alive players")
 MACRO_CONFIG_COL(ClPlayerIndicatorColorFrozen, cl_player_indicator_color_frozen, 4278255487, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for frozen players")
 MACRO_CONFIG_COL(ClPlayerIndicatorColorSafe, cl_player_indicator_color_safe, 4278190080, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_COLALPHA, "Color of the indicator for players in your team")
+
+// 饼状快捷栏：按住键显示，外环 6 个扇区 + 内圈 1 个槽，一共 7 个平级功能位
+MACRO_CONFIG_INT(ClQuickPie, cl_quickpie, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the quick pie while the quick pie key is held")
+MACRO_CONFIG_INT(ClQuickPieKey, cl_quickpie_key, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to hold for the quick pie (0 = unbound)")
+MACRO_CONFIG_INT(ClQuickPieRadius, cl_quickpie_radius, 190, 30, 400, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Radius of the quick pie in screen pixels")
+MACRO_CONFIG_INT(ClQuickPieAlpha, cl_quickpie_alpha, 85, 25, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the quick pie in percent (minimum 25)")
+MACRO_CONFIG_INT(ClQuickPieInner, cl_quickpie_inner, 42, 20, 60, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Inner circle radius of the quick pie in percent of the outer radius")
+MACRO_CONFIG_STR(ClQuickPieItems, cl_quickpie_items, 256, "lf.hammer;lf.trail;;;;", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Quick pie outer ring slots, semicolon separated (6 slots)")
+MACRO_CONFIG_STR(ClQuickPieCenter, cl_quickpie_center, 64, "lf.hammer", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Quick pie center slot")
+
+// 观察者显示：眼睛图标上方列出当前处于观战状态的玩家（协议不下发“谁在看谁”，这是降级版全服观战者名单）
+MACRO_CONFIG_INT(ClWatchersShow, cl_watchers_show, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show a compact list of spectating players above the spectator count")
+MACRO_CONFIG_INT(ClWatchersMax, cl_watchers_max, 5, 1, 10, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Maximum number of spectator names to show (extra spectators are summarized as +N)")
+MACRO_CONFIG_INT(ClWatchersAlpha, cl_watchers_alpha, 65, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the spectator name list in percent")
+
+// 智能钩：把鼠标方向吸附到扇形范围内最合适的玩家，不改玩家位置/速度/其他输入
+MACRO_CONFIG_INT(ClAutoHook, cl_auto_hook, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Snap the hook direction to the best player in a cone around the aim (0 = off)")
+MACRO_CONFIG_INT(ClAutoHookKey, cl_auto_hook_key, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle smart hook on/off (0 = unbound)")
+MACRO_CONFIG_INT(ClAutoHookAim, cl_auto_hook_aim, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook target choice: 0 = closest to aim, 1 = closest to player")
+MACRO_CONFIG_INT(ClAutoHookRange, cl_auto_hook_range, 400, 0, 2000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook range in world units (32 = 1 tile, 0 = use local player's hook length)")
+MACRO_CONFIG_INT(ClAutoHookAngle, cl_auto_hook_angle, 25, 2, 120, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Full angle of the smart hook targeting cone in degrees (2-120)")
+MACRO_CONFIG_INT(ClAutoHookShow, cl_auto_hook_show, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the smart hook cone and selected target while alive")
+MACRO_CONFIG_INT(ClAutoHookAlpha, cl_auto_hook_alpha, 30, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the smart hook overlay in percent")
+MACRO_CONFIG_INT(ClAutoHookLock, cl_auto_hook_lock, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook targeting mode: 0 = follow the mouse, 1 = lock the target until hook is released")
+MACRO_CONFIG_INT(ClAutoHookUpperHalf, cl_auto_hook_upper_half, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Allow smart hook to target players in the upper half around the local player (0 = lower half only)")
+MACRO_CONFIG_INT(ClAutoHookKog, cl_auto_hook_kog, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KOG mode: smart hook only targets frozen players who fell into water")
+
+// 设置页主题色：0 深海蓝（默认） 1 靛紫 2 墨绿 3 暖褐 4 石墨 5 胭脂
+MACRO_CONFIG_INT(ClClayPalette, cl_clay_palette, 0, 0, 5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Clay UI color palette (0 deep sea blue, 1 indigo, 2 emerald, 3 amber, 4 graphite, 5 rouge)")
 
 // 自动更新
 MACRO_CONFIG_INT(ClAutoUpdate, cl_auto_update, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Check the release pages for a newer client version when the menu is open")

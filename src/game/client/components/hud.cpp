@@ -83,6 +83,7 @@ void CHud::ResetHudContainers()
 		TextRender()->DeleteTextContainer(m_aPlayerPositionContainers[i]);
 		m_aPlayerPrevPosition[i] = -INFINITY;
 	}
+	ClearWatchers();
 }
 
 void CHud::OnWindowResize()
@@ -1270,6 +1271,143 @@ void CHud::RenderNinjaBarPos(const float x, float y, const float Width, const fl
 	Graphics()->WrapNormal();
 }
 
+float CHud::GetSpectatorCountTopY() const
+{
+	const float BoxHeight = 14.f;
+	float StartY = 285.0f - BoxHeight - 4; // 4 units distance to the next display;
+	if(g_Config.m_ClShowhudPlayerPosition || g_Config.m_ClShowhudPlayerSpeed || g_Config.m_ClShowhudPlayerAngle)
+	{
+		StartY -= 4;
+	}
+	StartY -= GetMovementInformationBoxHeight();
+
+	if(g_Config.m_ClShowhudScore)
+	{
+		StartY -= 56;
+	}
+
+	if(g_Config.m_ClShowhudDummyActions && !(GameClient()->m_Snap.m_pGameInfoObj->m_GameStateFlags & GAMESTATEFLAG_GAMEOVER) && Client()->DummyConnected())
+	{
+		StartY = StartY - 29.0f - 4; // dummy actions height and padding
+	}
+	return StartY;
+}
+
+void CHud::ClearWatchers()
+{
+	for(int i = 0; i < MAX_WATCHER_LINES; i++)
+	{
+		if(m_aWatcherTextContainers[i].Valid())
+			TextRender()->DeleteTextContainer(m_aWatcherTextContainers[i]);
+		m_aWatcherTextContainers[i].Reset();
+		m_aWatcherTextWidths[i] = 0.0f;
+	}
+	m_vWatchers.clear();
+	m_WatcherLineCount = 0;
+	m_WatchersCacheMax = -1;
+	m_WatchersLastUpdateTick = -1;
+}
+
+void CHud::UpdateWatchers()
+{
+	if(!g_Config.m_ClWatchersShow)
+	{
+		if(!m_vWatchers.empty() || m_WatcherLineCount > 0)
+			ClearWatchers();
+		return;
+	}
+
+	// 名单变化很慢：最多 5 次/秒扫一遍客户端列表，名字或显示上限变化时才重建文字排版。
+	const int64_t Now = Client()->GameTick(g_Config.m_ClDummy);
+	const int64_t RefreshTicks = std::max<int64_t>(1, Client()->GameTickSpeed() / 5);
+	if(m_WatchersLastUpdateTick >= 0 && Now >= m_WatchersLastUpdateTick && Now - m_WatchersLastUpdateTick < RefreshTicks)
+		return;
+	m_WatchersLastUpdateTick = Now;
+
+	std::vector<std::string> vFound;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		if(i == GameClient()->m_aLocalIds[0] || (Client()->DummyConnected() && i == GameClient()->m_aLocalIds[1]))
+			continue;
+		const auto &ClientData = GameClient()->m_aClients[i];
+		if(!ClientData.m_Active || ClientData.m_aName[0] == '\0')
+			continue;
+
+		bool IsWatching;
+		if(Client()->IsSixup())
+		{
+			// 0.7 / 6up 的连接带有 “正在 watching” 的玩家标记
+			IsWatching = Client()->m_TranslationContext.m_aClients[i].m_PlayerFlags7 & protocol7::PLAYERFLAG_WATCHING;
+		}
+		else
+		{
+			// 0.6 协议不下发观战关系，只能列出当前处于旁观状态的玩家。
+			IsWatching = ClientData.m_Spec;
+		}
+		if(IsWatching)
+			vFound.emplace_back(ClientData.m_aName);
+	}
+
+	const int MaxShown = std::min(std::max(g_Config.m_ClWatchersMax, 1), 10);
+	if(vFound == m_vWatchers && MaxShown == m_WatchersCacheMax)
+		return;
+
+	for(int i = 0; i < MAX_WATCHER_LINES; i++)
+	{
+		if(m_aWatcherTextContainers[i].Valid())
+			TextRender()->DeleteTextContainer(m_aWatcherTextContainers[i]);
+		m_aWatcherTextContainers[i].Reset();
+		m_aWatcherTextWidths[i] = 0.0f;
+	}
+	m_vWatchers = std::move(vFound);
+	m_WatchersCacheMax = MaxShown;
+
+	const int Shown = std::min((int)m_vWatchers.size(), MaxShown);
+	const int Overflow = (int)m_vWatchers.size() - Shown;
+	m_WatcherLineCount = Shown + (Overflow > 0 ? 1 : 0);
+	for(int i = 0; i < m_WatcherLineCount; i++)
+	{
+		char aBuf[MAX_NAME_LENGTH + 24];
+		if(i < Shown)
+			str_copy(aBuf, m_vWatchers[i].c_str(), sizeof(aBuf));
+		else
+			str_format(aBuf, sizeof(aBuf), "+%d", Overflow);
+
+		CTextCursor Cursor;
+		Cursor.SetPosition(vec2(0.0f, 0.0f));
+		Cursor.m_FontSize = WATCHER_FONT_SIZE;
+		const auto OldFlags = TextRender()->GetRenderFlags();
+		TextRender()->SetRenderFlags(OldFlags | TEXT_RENDER_FLAG_ONE_TIME_USE);
+		TextRender()->CreateTextContainer(m_aWatcherTextContainers[i], &Cursor, aBuf);
+		TextRender()->SetRenderFlags(OldFlags);
+		m_aWatcherTextWidths[i] = TextRender()->TextWidth(WATCHER_FONT_SIZE, aBuf, -1, -1.0f);
+	}
+}
+
+void CHud::RenderWatcherList()
+{
+	// 与眼睛计数共用“是否显示观众 HUD”的开关；即使自己在观战或死亡也照常列出。
+	if(!g_Config.m_ClWatchersShow || !g_Config.m_ClShowhudSpectatorCount)
+		return;
+	UpdateWatchers();
+	if(m_WatcherLineCount == 0)
+		return;
+
+	const float Alpha = g_Config.m_ClWatchersAlpha / 100.0f;
+	const ColorRGBA TextColor(1.0f, 1.0f, 1.0f, Alpha);
+	const ColorRGBA OutlineColor(0.0f, 0.0f, 0.0f, Alpha * 0.65f);
+	const float LineHeight = 8.0f;
+	const float Right = m_Width - 2.0f;
+	const float Bottom = GetSpectatorCountTopY() - 4.0f;
+	const float Top = Bottom - m_WatcherLineCount * LineHeight;
+	for(int i = 0; i < m_WatcherLineCount; i++)
+	{
+		if(!m_aWatcherTextContainers[i].Valid())
+			continue;
+		TextRender()->RenderTextContainer(m_aWatcherTextContainers[i], TextColor, OutlineColor, Right - m_aWatcherTextWidths[i], Top + i * LineHeight);
+	}
+}
+
 void CHud::RenderSpectatorCount()
 {
 	if(!g_Config.m_ClShowhudSpectatorCount)
@@ -1320,22 +1458,7 @@ void CHud::RenderSpectatorCount()
 	const float BoxWidth = 13.f + TextRender()->TextWidth(Fontsize, aBuf);
 
 	float StartX = m_Width - BoxWidth;
-	float StartY = 285.0f - BoxHeight - 4; // 4 units distance to the next display;
-	if(g_Config.m_ClShowhudPlayerPosition || g_Config.m_ClShowhudPlayerSpeed || g_Config.m_ClShowhudPlayerAngle)
-	{
-		StartY -= 4;
-	}
-	StartY -= GetMovementInformationBoxHeight();
-
-	if(g_Config.m_ClShowhudScore)
-	{
-		StartY -= 56;
-	}
-
-	if(g_Config.m_ClShowhudDummyActions && !(GameClient()->m_Snap.m_pGameInfoObj->m_GameStateFlags & GAMESTATEFLAG_GAMEOVER) && Client()->DummyConnected())
-	{
-		StartY = StartY - 29.0f - 4; // dummy actions height and padding
-	}
+	const float StartY = GetSpectatorCountTopY();
 
 	Graphics()->DrawRect(StartX, StartY, BoxWidth, BoxHeight, ColorRGBA(0.0f, 0.0f, 0.0f, 0.4f), IGraphics::CORNER_L, 5.0f);
 
@@ -1410,7 +1533,7 @@ inline int CHud::GetDigitsIndex(int Value, int Max)
 	return DigitsIndex;
 }
 
-inline float CHud::GetMovementInformationBoxHeight()
+inline float CHud::GetMovementInformationBoxHeight() const
 {
 	if(GameClient()->m_Snap.m_SpecInfo.m_Active && (GameClient()->m_Snap.m_SpecInfo.m_SpectatorId == SPEC_FREEVIEW || GameClient()->m_aClients[GameClient()->m_Snap.m_SpecInfo.m_SpectatorId].m_SpecCharPresent))
 		return g_Config.m_ClShowhudPlayerPosition ? 3.0f * MOVEMENT_INFORMATION_LINE_HEIGHT + 2.0f : 0.0f;
@@ -2101,6 +2224,9 @@ void CHud::OnRender()
 	if(!GameClient()->m_Snap.m_pGameInfoObj)
 		return;
 
+	// 此时世界屏幕坐标仍由地图层保留；先画世界空间的智能钩扇形与目标高亮，再切回 HUD 坐标
+	GameClient()->m_Controls.RenderAutoHookOverlay();
+
 	m_Width = 300.0f * Graphics()->ScreenAspect();
 	m_Height = 300.0f;
 	Graphics()->MapScreenToSize(m_Width, m_Height);
@@ -2148,6 +2274,9 @@ void CHud::OnRender()
 			RenderSpectatorHud();
 		}
 
+		// 即使自己在观战或死亡也显示观战者名单；开关跟随观众 HUD。
+		RenderWatcherList();
+
 		// 灵动岛常驻时关闭原生游戏计时，避免两处时间重复
 		if(g_Config.m_ClShowhudTimer && !g_Config.m_ClDynamicIsland)
 			RenderGameTimer();
@@ -2163,8 +2292,6 @@ void CHud::OnRender()
 			RenderLocalTime((m_Width / 7) * 3);
 		m_MusicIsland.UpdateOpenState();
 		m_MusicIsland.Render(m_Width, m_Height);
-		// ⑤ 别人 /swap 我的小胶囊画在卡片之后，避免被卡片压住
-		m_MusicIsland.RenderSwapPopup(m_Width, m_Height);
 		if(Client()->State() != IClient::STATE_DEMOPLAYBACK)
 			RenderConnectionWarning();
 		RenderTeambalanceWarning();
@@ -2172,6 +2299,8 @@ void CHud::OnRender()
 		if(g_Config.m_ClShowRecord)
 			RenderRecord();
 	}
+	// ⑤ 别人 /swap 我的小胶囊及功能开关提示不依赖 ClShowhud：关了 HUD 也要能看见开关反馈
+	m_MusicIsland.RenderSwapPopup(m_Width, m_Height);
 	RenderTargetInfoOverlay();
 
 	RenderCursor();
