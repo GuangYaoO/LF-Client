@@ -188,7 +188,9 @@ void CMenusStart::RenderStartMenu(CUIRect MainView)
 			const float BadgeHeight = 16.0f;
 			Badge.w = BadgeWidth;
 			Badge.h = BadgeHeight;
-			Badge.x = CurVersion.x + CurVersion.w - 34.0f - BadgeWidth;
+			// 按实际字宽把标记放在版本号左侧，留出固定间距，避免窄字体或后续版本号变长时重叠。
+			const float VersionWidth = TextRender()->TextWidth(14.0f, GAME_RELEASE_VERSION, -1, -1.0f);
+			Badge.x = CurVersion.x + CurVersion.w - VersionWidth - 8.0f - BadgeWidth;
 			Badge.y = CurVersion.y + (CurVersion.h - BadgeHeight) * 0.5f;
 
 			char aBadge[32] = "有新版本";
