@@ -1,6 +1,6 @@
 {
   "version": "20.6.6",
-  "zip": "https://gitee.com/yangwxk/LF-Client/releases/download/v20.6.6/LF-Client_20.6.6.zip",
+  "zip": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6.6/LF-Client_20.6.6.zip",
   "zip_github": "https://github.com/GuangYaoO/LF-Client/releases/download/v20.6.6/LF-Client_20.6.6.zip",
   "sha256": "1AF3735AE30C2900CAE491CE4FE9F1AE83211A9088343ADD0E68F1E4E659AC86",
   "notes": "20.6.6：重绘快捷饼、标准104键键盘与鼠标示意图；快捷饼支持点击执行/滑到即用、拖动换位与清空；新增六套界面主题色、观战者名单与开关；自动切锤增强，修复网易云歌词/封面及稳定性问题"
