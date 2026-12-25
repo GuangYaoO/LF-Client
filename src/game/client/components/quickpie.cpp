@@ -36,10 +36,6 @@ static const SQuickPieAction s_aQuickPieActions[] = {
 	{"lf.hammer", "自动切锤", "toggle cl_auto_switch_hammer 0 1", "切锤", &g_Config.m_ClAutoSwitchHammer},
 	{"lf.guard", "保护名单", "toggle cl_auto_hammer_guard 0 1", "切锤", &g_Config.m_ClAutoHammerGuard},
 
-	{"lf.autohook", "智能钩", "toggle cl_auto_hook 0 1", "智能钩", &g_Config.m_ClAutoHook},
-	{"lf.ahshow", "显示扇形", "toggle cl_auto_hook_show 0 1", "智能钩", &g_Config.m_ClAutoHookShow},
-	{"lf.ahlock", "锁定目标", "toggle cl_auto_hook_lock 0 1", "智能钩", &g_Config.m_ClAutoHookLock},
-	{"lf.ahupper", "上半圆也选", "toggle cl_auto_hook_upper_half 0 1", "智能钩", &g_Config.m_ClAutoHookUpperHalf},
 
 	{"lf.trail", "拖尾", "toggle show_trail 0 1", "拖尾", &g_Config.m_ClShowTrail},
 	{"lf.trailrainbow", "彩虹", "toggle show_trail_rainbow 0 1", "拖尾", &g_Config.m_ClShowTrailRainbow},
@@ -125,6 +121,8 @@ const char *CQuickPie::ConfiguredId(int Slot)
 	SplitQuickPieItems(s_aSlots, g_Config.m_ClQuickPieItems);
 	if(Slot >= 0 && Slot < NUM_OUTER)
 		return &s_aSlots[Slot * 32];
+	if(Slot == SLOT_CENTER && !CenterSlotEnabled())
+		return "";
 	return g_Config.m_ClQuickPieCenter;
 }
 
@@ -149,6 +147,11 @@ int CQuickPie::NumIds() { return s_NumQuickPieActions + 1; } // +1 = 空槽
 bool CQuickPie::IsUsableKey(int Key)
 {
 	return Key > KEY_FIRST && Key < KEY_LAST && Key != KEY_ESCAPE && Key != KEY_BACKSPACE && Key != KEY_MOUSE_1;
+}
+
+bool CQuickPie::CenterSlotEnabled()
+{
+	return g_Config.m_ClQuickPieTrigger == TRIGGER_CLICK;
 }
 
 const char *CQuickPie::IdAt(int Index)
@@ -192,6 +195,8 @@ void CQuickPie::OnReset()
 	m_HotKeyWasDown = false;
 	m_HotKeyOpened = false;
 	m_Selected = -1;
+	m_HoverPrimed = false;
+	m_HoverBlockedSlot = -1;
 }
 
 void CQuickPie::OnRelease()
@@ -225,6 +230,8 @@ void CQuickPie::ConKeyQuickPie(IConsole::IResult *pResult, void *pUserData)
 		{
 			pSelf->m_Active = true;
 			pSelf->m_Selected = -1;
+			pSelf->m_HoverPrimed = false;
+			pSelf->m_HoverBlockedSlot = -1;
 		}
 		// 命令是按下/抬起成对发来的，由它负责这次开关，不算「轮询热键还按着」
 		pSelf->m_HotKeyOpened = false;
@@ -302,6 +309,9 @@ bool CQuickPie::OnInput(const IInput::CEvent &Event)
 	}
 	if(Event.m_Key == KEY_MOUSE_1)
 	{
+		// 滑到触发不需要点击确认；开饼期间仍吃掉左键，免得选饼时顺手开火。
+		if(g_Config.m_ClQuickPieTrigger == TRIGGER_HOVER)
+			return true;
 		// 悬停只负责高亮；真正执行必须由这一下左键确认。
 		// 无论点没点到槽，都吃掉这次左键，免得选饼时顺手开火。
 		// 用点击这一瞬间的准星重新算命中，不读上一帧的悬停结果：
@@ -320,6 +330,9 @@ bool CQuickPie::OnInput(const IInput::CEvent &Event)
 
 void CQuickPie::OnRender()
 {
+	// 滑到触发时中心槽不可装配、也不可执行；旧配置残留值在这里清掉。
+	if(g_Config.m_ClQuickPieTrigger == TRIGGER_HOVER && g_Config.m_ClQuickPieCenter[0] != '\0')
+		g_Config.m_ClQuickPieCenter[0] = '\0';
 	if(Client()->State() != IClient::STATE_ONLINE && Client()->State() != IClient::STATE_DEMOPLAYBACK)
 	{
 		ClosePie();
@@ -349,6 +362,8 @@ void CQuickPie::OnRender()
 			m_Active = true;
 			m_HotKeyOpened = true;
 			m_Selected = -1;
+			m_HoverPrimed = false;
+			m_HoverBlockedSlot = -1;
 		}
 		else if(HotReleased && m_HotKeyOpened)
 		{
@@ -425,6 +440,26 @@ void CQuickPie::OnRender()
 			const int Selected = (int)(Shifted / (2.0f * pi / (float)NUM_OUTER)) % NUM_OUTER;
 			m_Selected = QuickPieSlotIsUsable(Selected) ? Selected : -1;
 		}
+	}
+
+	if(g_Config.m_ClQuickPieTrigger == TRIGGER_HOVER && AnyConfigured)
+	{
+		// 开饼第一帧只记下指针起初落在哪一格（多半本来就在某个扇区上），
+		// 等指针真正滑到另一个外圈扇区（或先离开再滑入）时才执行，避免开饼瞬发。
+		if(!m_HoverPrimed)
+		{
+			m_HoverPrimed = true;
+			m_HoverBlockedSlot = m_Selected;
+		}
+		else if(m_Selected >= 0 && m_Selected != m_HoverBlockedSlot)
+		{
+			const int Triggered = m_Selected;
+			ClosePie();
+			ExecuteSlot(Triggered);
+			return;
+		}
+		else if(m_Selected < 0)
+			m_HoverBlockedSlot = -1;
 	}
 
 	// 至少保留 25% 可见度，避免调成全透明后饼看不见却照样吞左键、触发功能。
@@ -725,13 +760,13 @@ void CQuickPie::RenderPie(IGraphics *pGfx, ITextRender *pText, vec2 Center, floa
 		pText->Text(Pos.x - Width * 0.5f, Pos.y - FontSize * 0.5f, FontSize, pLabel, -1.0f);
 	}
 	{
-		const char *pCenterLabel = LabelOfId(g_Config.m_ClQuickPieCenter);
+		const char *pCenterLabel = LabelOfId(ConfiguredId(SLOT_CENTER));
 		if(pCenterLabel[0] != '\0')
 		{
 			const float Width = pText->TextWidth(FontSize, pCenterLabel);
 			pText->TextColor(ColorRGBA(0.0f, 0.0f, 0.0f, 0.55f * Alpha));
 			pText->Text(Center.x - Width * 0.5f + 1.0f, Center.y - FontSize * 0.5f + 1.0f, FontSize, pCenterLabel, -1.0f);
-			pText->TextColor(QuickPieToggleIsOn(g_Config.m_ClQuickPieCenter) ? ColorRGBA(0.50f, 1.0f, 0.72f, 0.97f * Alpha) : ColorRGBA(0.96f, 0.97f, 1.0f, 0.97f * Alpha));
+			pText->TextColor(QuickPieToggleIsOn(ConfiguredId(SLOT_CENTER)) ? ColorRGBA(0.50f, 1.0f, 0.72f, 0.97f * Alpha) : ColorRGBA(0.96f, 0.97f, 1.0f, 0.97f * Alpha));
 			pText->Text(Center.x - Width * 0.5f, Center.y - FontSize * 0.5f, FontSize, pCenterLabel, -1.0f);
 		}
 	}
@@ -757,6 +792,8 @@ void CQuickPie::SetConfiguredId(int Slot, const char *pId)
 	}
 	else if(Slot == SLOT_CENTER)
 	{
+		if(!CenterSlotEnabled())
+			return;
 		str_copy(g_Config.m_ClQuickPieCenter, pId == nullptr ? "" : pId, sizeof(g_Config.m_ClQuickPieCenter));
 	}
 }

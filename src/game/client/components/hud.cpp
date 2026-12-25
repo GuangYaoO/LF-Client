@@ -2224,8 +2224,6 @@ void CHud::OnRender()
 	if(!GameClient()->m_Snap.m_pGameInfoObj)
 		return;
 
-	// 此时世界屏幕坐标仍由地图层保留；先画世界空间的智能钩扇形与目标高亮，再切回 HUD 坐标
-	GameClient()->m_Controls.RenderAutoHookOverlay();
 
 	m_Width = 300.0f * Graphics()->ScreenAspect();
 	m_Height = 300.0f;

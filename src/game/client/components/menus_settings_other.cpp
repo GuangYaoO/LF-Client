@@ -3,6 +3,7 @@
 #include "menus.h"
 
 #include "ui_clay.h"
+#include "quickpie.h"
 
 #include <base/io.h>
 #include <base/str.h>
@@ -149,10 +150,559 @@ static void AutoSkinListToggle(const char *pName)
 	str_copy(g_Config.m_ClAutoSkinList, Joined.c_str(), sizeof(g_Config.m_ClAutoSkinList));
 }
 
+// ---------------------------------------------------------------------------
+// 键位页鼠标示意图。和快捷饼同一个思路：每个像素按到轮廓/圆角矩形的距离算
+// 覆盖率，烘焙成一张小贴图（按悬停的部件缓存），不再用十来个半透明圆角矩形
+// 硬拼——之前机身颜色几乎等于卡片底色、左右键是两块亮板、滚轮和侧键是粗胶囊，
+// 叠在一起像几块贴纸。烘焙版有完整的机身轮廓、竖向渐变、细接缝和金属滚轮，
+// 每个可点的部件还有自己的悬停配色。
+// ---------------------------------------------------------------------------
+enum
+{
+	MOUSE_DIAGRAM_W = 100,
+	MOUSE_DIAGRAM_H = 112,
+	MOUSE_DIAGRAM_BODY_X = 8,
+	MOUSE_DIAGRAM_BODY_Y = 3,
+	MOUSE_DIAGRAM_BODY_W = 84,
+	MOUSE_DIAGRAM_BODY_H = 104,
+	MOUSE_DIAGRAM_SS = 3, // 每轴 3 倍超采样：贴图仍按逻辑尺寸 100×112 显示
+	MOUSE_DIAGRAM_SHADOW_SHIFT = 8, // 3× 样本的向下偏移 = 2.67 逻辑像素
+};
+
+enum
+{
+	MOUSE_HOVER_LEFT = 1 << 0,
+	MOUSE_HOVER_RIGHT = 1 << 1,
+	MOUSE_HOVER_WHEEL = 1 << 2,
+	MOUSE_HOVER_SIDE1 = 1 << 3,
+	MOUSE_HOVER_SIDE2 = 1 << 4,
+};
+
+static const float s_MouseSplitY = 39.5f;
+static const float s_MouseSlotTop = 4.0f;
+static const float s_MouseSlotW = 17.0f;
+static const float s_MouseSlotH = 27.0f;
+static const float s_MouseWheelTop = 8.0f;
+static const float s_MouseWheelH = 22.0f;
+static const float s_MouseWheelHalfW = 5.0f;
+static const float s_MouseSideW = 18.0f;
+static const float s_MouseSideX = 8.0f;
+static const float s_MouseSideY[2] = {49.0f, 69.5f};
+static const float s_MouseSideH[2] = {18.0f, 18.5f};
+
+// 机身半宽随纵向位置变化：上半段是饱满的圆顶，下半段稍收，近似一枚现代鼠标的俯视线稿
+static float MouseDiagramHalfWidth(float Y)
+{
+	const float V = Y / (float)MOUSE_DIAGRAM_BODY_H;
+	if(V <= 0.0f || V >= 1.0f)
+		return 0.0f;
+	const float Vc = 0.40f, TopPow = 2.35f, BotPow = 2.75f;
+	float Shape;
+	if(V <= Vc)
+		Shape = powf(1.0f - powf((Vc - V) / Vc, TopPow), 1.0f / TopPow);
+	else
+		Shape = powf(1.0f - powf((V - Vc) / (1.0f - Vc), BotPow), 1.0f / BotPow);
+	return (float)MOUSE_DIAGRAM_BODY_W * 0.5f * Shape;
+}
+
+// 机身右半轮廓折线（局部坐标，左上角为原点，从顶部中点到底部中点）。
+// 轮廓左右对称，求距离时把查询点镜像到右半再遍历，段数减半。
+static const std::vector<vec2> &MouseDiagramOutline()
+{
+	static const std::vector<vec2> s_vOutline = []() {
+		std::vector<vec2> v;
+		const int N = 90;
+		const float Vc = 0.40f * (float)MOUSE_DIAGRAM_BODY_H;
+		const float HalfW = (float)MOUSE_DIAGRAM_BODY_W * 0.5f;
+		for(int i = 0; i <= N; i++)
+		{
+			const float Y = Vc * (float)i / (float)N;
+			v.emplace_back(HalfW + MouseDiagramHalfWidth(Y), Y);
+		}
+		for(int i = 1; i <= N; i++)
+		{
+			const float Y = Vc + ((float)MOUSE_DIAGRAM_BODY_H - Vc) * (float)i / (float)N;
+			v.emplace_back(HalfW + MouseDiagramHalfWidth(Y), Y);
+		}
+		return v;
+	}();
+	return s_vOutline;
+}
+
+// 有符号距离（逻辑像素）：轮廓内为正
+static float MouseDiagramBodyDistance(float X, float Y)
+{
+	const std::vector<vec2> &v = MouseDiagramOutline();
+	const int Num = (int)v.size();
+	const float CenterX = (float)MOUSE_DIAGRAM_BODY_W * 0.5f;
+	const float Px = CenterX + fabsf(X - CenterX);
+	float Best = 1e9f;
+	for(int i = 0; i + 1 < Num; i++)
+	{
+		const vec2 &A = v[i];
+		const vec2 &B = v[i + 1];
+		const float Ax = B.x - A.x, Ay = B.y - A.y;
+		const float Len2 = Ax * Ax + Ay * Ay;
+		const float T = Len2 > 0.0f ? std::clamp(((Px - A.x) * Ax + (Y - A.y) * Ay) / Len2, 0.0f, 1.0f) : 0.0f;
+		const float Dx = Px - (A.x + Ax * T), Dy = Y - (A.y + Ay * T);
+		Best = std::min(Best, sqrtf(Dx * Dx + Dy * Dy));
+	}
+	const bool Inside = X >= 0.0f && X <= (float)MOUSE_DIAGRAM_BODY_W && Y >= 0.0f && Y <= (float)MOUSE_DIAGRAM_BODY_H &&
+		fabsf(X - CenterX) <= MouseDiagramHalfWidth(Y);
+	return Inside ? Best : -Best;
+}
+
+// 圆角矩形有符号距离（内负外正）；胶囊就是 r = 半宽 的特例
+static float MouseDiagramRoundRectSdf(float X, float Y, float Cx, float Cy, float HalfW, float HalfH, float R)
+{
+	const float Qx = fabsf(X - Cx) - (HalfW - R);
+	const float Qy = fabsf(Y - Cy) - (HalfH - R);
+	const float Ox = std::max(Qx, 0.0f), Oy = std::max(Qy, 0.0f);
+	return sqrtf(Ox * Ox + Oy * Oy) + std::min(std::max(Qx, Qy), 0.0f) - R;
+}
+
+static void MouseDiagramBlend(float *pColor, float R, float G, float B, float W)
+{
+	W = std::clamp(W, 0.0f, 1.0f);
+	pColor[0] += (R - pColor[0]) * W;
+	pColor[1] += (G - pColor[1]) * W;
+	pColor[2] += (B - pColor[2]) * W;
+}
+
+// 3× 超采样的机身有符号距离场（只算一次，所有悬停状态共用）。样本 (ix,iy) 的
+// 逻辑坐标是 ((ix+0.5)/SS, (iy+0.5)/SS)。
+static const std::vector<float> &MouseDiagramDistanceField()
+{
+	static const std::vector<float> s_vField = []() {
+		const int W = MOUSE_DIAGRAM_W * MOUSE_DIAGRAM_SS;
+		const int H = MOUSE_DIAGRAM_H * MOUSE_DIAGRAM_SS;
+		std::vector<float> v((size_t)W * H);
+		for(int Y = 0; Y < H; Y++)
+		{
+			const float Sy = ((float)Y + 0.5f) / (float)MOUSE_DIAGRAM_SS - (float)MOUSE_DIAGRAM_BODY_Y;
+			for(int X = 0; X < W; X++)
+			{
+				const float Sx = ((float)X + 0.5f) / (float)MOUSE_DIAGRAM_SS - (float)MOUSE_DIAGRAM_BODY_X;
+				v[(size_t)Y * W + X] = MouseDiagramBodyDistance(Sx, Sy);
+			}
+		}
+		return v;
+	}();
+	return s_vField;
+}
+
+// 每个输出像素取 3×3 个子样本：子样本内用硬边判定形状内外，颜色/渐变仍按浮点
+// 求值，最后对预乘颜色和 alpha 做盒式平均。1 逻辑像素的直线正好落在整行/整列，
+// 缩放后是干净的一条；圆弧和斜边靠 9 个样本得到平滑覆盖率，不再一格格的。
+static IGraphics::CTextureHandle MouseDiagramMakeTexture(IGraphics *pGfx, int HoverMask)
+{
+	const int SS = MOUSE_DIAGRAM_SS;
+	const int FieldW = MOUSE_DIAGRAM_W * SS;
+	const std::vector<float> &vField = MouseDiagramDistanceField();
+
+	CImageInfo Image;
+	Image.m_Width = MOUSE_DIAGRAM_W;
+	Image.m_Height = MOUSE_DIAGRAM_H;
+	Image.m_Format = CImageInfo::FORMAT_RGBA;
+	Image.Allocate();
+
+	const float AccR = 0.38f, AccG = 0.86f, AccB = 0.94f; // 与键位页强调色一致
+	const float CenterX = (float)MOUSE_DIAGRAM_BODY_W * 0.5f + 0.5f; // 滚轮/竖缝对准像素列中心
+	const bool HoverL = (HoverMask & MOUSE_HOVER_LEFT) != 0;
+	const bool HoverR = (HoverMask & MOUSE_HOVER_RIGHT) != 0;
+	const bool HoverWheel = (HoverMask & MOUSE_HOVER_WHEEL) != 0;
+	auto Lerp = [](float A, float B, float T) { return A + (B - A) * T; };
+	auto Smooth = [](float E0, float E1, float X) {
+		const float T = std::clamp((X - E0) / (E1 - E0), 0.0f, 1.0f);
+		return T * T * (3.0f - 2.0f * T);
+	};
+
+	for(int Y = 0; Y < MOUSE_DIAGRAM_H; Y++)
+	{
+		for(int X = 0; X < MOUSE_DIAGRAM_W; X++)
+		{
+			float SumR = 0.0f, SumG = 0.0f, SumB = 0.0f, SumA = 0.0f;
+			for(int Sy = 0; Sy < SS; Sy++)
+			{
+				const int Iy = Y * SS + Sy;
+				const float Ly = ((float)Iy + 0.5f) / (float)SS - (float)MOUSE_DIAGRAM_BODY_Y;
+				for(int Sx = 0; Sx < SS; Sx++)
+				{
+					const int Ix = X * SS + Sx;
+					const float Lx = ((float)Ix + 0.5f) / (float)SS - (float)MOUSE_DIAGRAM_BODY_X;
+					const float Sd = vField[(size_t)Iy * FieldW + Ix];
+
+					// ---- 背景：只留一层向下偏移的柔和投影（预乘黑），逻辑偏移约 2.67px ----
+					const float SdShadow = Iy >= MOUSE_DIAGRAM_SHADOW_SHIFT ? vField[(size_t)(Iy - MOUSE_DIAGRAM_SHADOW_SHIFT) * FieldW + Ix] : -1000.0f;
+					const float BgA = Smooth(-5.0f, 5.5f, SdShadow) * 0.42f;
+
+					// 机身外（硬边判定）：这个子样本只有黑色投影 / 透明
+					if(Sd <= 0.0f)
+					{
+						SumA += BgA;
+						continue;
+					}
+
+					// ---- 机身内：直通色，逐层按覆盖率混合 ----
+					float aFg[3];
+					if(Ly < s_MouseSplitY)
+					{
+						const float T = std::clamp(Ly / s_MouseSplitY, 0.0f, 1.0f);
+						aFg[0] = Lerp(71.0f, 50.0f, T) / 255.0f;
+						aFg[1] = Lerp(85.0f, 61.0f, T) / 255.0f;
+						aFg[2] = Lerp(108.0f, 80.0f, T) / 255.0f;
+					}
+					else
+					{
+						const float T = std::clamp((Ly - s_MouseSplitY) / ((float)MOUSE_DIAGRAM_BODY_H - s_MouseSplitY), 0.0f, 1.0f);
+						aFg[0] = Lerp(42.0f, 24.0f, T) / 255.0f;
+						aFg[1] = Lerp(51.0f, 30.0f, T) / 255.0f;
+						aFg[2] = Lerp(68.0f, 44.0f, T) / 255.0f;
+					}
+					auto Paint = [&](float R, float G, float B, float W) { MouseDiagramBlend(aFg, R, G, B, W); };
+
+					// 顶部柔光：让圆顶亮一点
+					const float Sheen = expf(-((Ly - 10.0f) / 11.0f) * ((Ly - 10.0f) / 11.0f)) *
+						std::clamp(1.0f - fabsf(Lx - CenterX + 5.0f) / CenterX, 0.0f, 1.0f);
+					Paint(0.80f, 0.88f, 1.0f, 0.065f * Sheen);
+
+					// 左右键悬停：给上半区铺一层淡淡的强调色
+					const float HovZone = Ly < s_MouseSplitY ? ((Lx < CenterX) ? (HoverL ? 1.0f : 0.0f) : (HoverR ? 1.0f : 0.0f)) : 0.0f;
+					if(HovZone > 0.0f)
+					{
+						Paint(AccR, AccG, AccB, 0.17f * HovZone);
+						Paint(1.0f, 1.0f, 1.0f, 0.035f * HovZone);
+					}
+
+					// 贴边的一圈内阴影，把机身"压"出一点厚度
+					const float InnerSh = expf(-Sd / 3.2f);
+					Paint(0.015f, 0.02f, 0.035f, 0.28f * InnerSh * std::clamp(1.0f - Ly / (float)MOUSE_DIAGRAM_BODY_H * 0.25f, 0.0f, 1.0f));
+
+					// 外沿细亮边（上亮下淡），宽度 1.15 逻辑像素
+					const bool InRim = Sd < 1.15f;
+					const float Topness = std::clamp(1.0f - Ly / (float)MOUSE_DIAGRAM_BODY_H, 0.0f, 1.0f);
+					if(InRim)
+					{
+						Paint(Lerp(0.56f, 0.66f, Topness), Lerp(0.63f, 0.76f, Topness), Lerp(0.75f, 0.90f, Topness),
+							0.46f + 0.24f * Topness);
+						if(HovZone > 0.0f)
+							Paint(AccR, AccG, AccB, 0.35f * HovZone);
+					}
+
+					// 左右键之间的竖缝 + 按键区与掌托之间的横缝：都是正好 1 逻辑像素宽、对准整像素的实线
+					const bool SeamH = fabsf(Ly - s_MouseSplitY) <= 0.5f;
+					const bool SeamV = fabsf(Lx - CenterX) <= 0.5f && Ly <= s_MouseSplitY + 1.0f;
+					if(SeamH || SeamV)
+						Paint(0.025f, 0.035f, 0.055f, 0.62f);
+					// 横缝下缘一道 1px 的淡反光，表现上下壳的接缝
+					if(fabsf(Ly - (s_MouseSplitY + 1.5f)) <= 0.5f)
+						Paint(0.66f, 0.75f, 0.92f, 0.10f);
+
+					// ---- 滚轮槽：深色胶囊 + 内缘亮边 + 顶部阴影 ----
+					const float SlotCy = s_MouseSlotTop + s_MouseSlotH * 0.5f;
+					const float SdSlot = MouseDiagramRoundRectSdf(Lx, Ly, CenterX, SlotCy, s_MouseSlotW * 0.5f, s_MouseSlotH * 0.5f, s_MouseSlotW * 0.5f);
+					if(SdSlot < 0.0f)
+					{
+						Paint(0.035f, 0.048f, 0.075f, 0.97f);
+						const float SlotGrad = std::clamp(1.0f - Ly / (s_MouseSlotTop + s_MouseSlotH), 0.0f, 1.0f);
+						Paint(0.075f, 0.10f, 0.15f, 0.35f * SlotGrad);
+						const float SlotRim = std::clamp(1.2f + SdSlot, 0.0f, 1.0f);
+						Paint(0.52f, 0.64f, 0.82f, SlotRim * 0.38f);
+						Paint(0.01f, 0.015f, 0.025f, expf(-std::max(Ly - s_MouseSlotTop, 0.0f) / 3.0f) * 0.35f);
+					}
+
+					// ---- 滚轮：中间亮两侧暗的金属圆柱 + 细亮边 + 三道暗槽 ----
+					const float WheelCy = s_MouseWheelTop + s_MouseWheelH * 0.5f;
+					const float SdWheel = MouseDiagramRoundRectSdf(Lx, Ly, CenterX, WheelCy, s_MouseWheelHalfW, s_MouseWheelH * 0.5f, s_MouseWheelHalfW);
+					if(SdWheel < 0.0f)
+					{
+						const float Nx = std::clamp((Lx - CenterX) / s_MouseWheelHalfW, -1.0f, 1.0f);
+						const float Band = expf(-((Nx + 0.25f) / 0.58f) * ((Nx + 0.25f) / 0.58f));
+						const float WheelDim = 1.0f - 0.16f * std::clamp((Ly - s_MouseWheelTop) / s_MouseWheelH, 0.0f, 1.0f);
+						float WheelCol[3];
+						WheelCol[0] = Lerp(0.25f, 0.55f, Band) * WheelDim;
+						WheelCol[1] = Lerp(0.31f, 0.63f, Band) * WheelDim;
+						WheelCol[2] = Lerp(0.42f, 0.76f, Band) * WheelDim;
+						if(HoverWheel)
+						{
+							WheelCol[0] = Lerp(Lerp(WheelCol[0], AccR, 0.26f), 1.0f, 0.05f);
+							WheelCol[1] = Lerp(Lerp(WheelCol[1], AccG, 0.26f), 1.0f, 0.05f);
+							WheelCol[2] = Lerp(Lerp(WheelCol[2], AccB, 0.26f), 1.0f, 0.05f);
+						}
+						MouseDiagramBlend(aFg, WheelCol[0], WheelCol[1], WheelCol[2], 1.0f);
+						const float WheelRim = std::clamp(1.15f + SdWheel, 0.0f, 1.0f);
+						Paint(0.86f, 0.92f, 1.0f, WheelRim * (HoverWheel ? 0.67f : 0.42f));
+						for(int g = 0; g < 3; g++)
+						{
+							const float Gy = s_MouseWheelTop + s_MouseWheelH * (0.28f + 0.22f * (float)g);
+							const float SdGroove = MouseDiagramRoundRectSdf(Lx, Ly, CenterX, Gy, 2.4f, 0.60f, 0.60f);
+							if(SdGroove < 0.0f)
+								Paint(0.06f, 0.085f, 0.13f, 0.70f);
+							const float SdGlint = MouseDiagramRoundRectSdf(Lx, Ly, CenterX, Gy + 1.25f, 2.3f, 0.42f, 0.42f);
+							if(SdGlint < 0.0f)
+								Paint(0.86f, 0.92f, 1.0f, 0.16f);
+						}
+					}
+
+					// ---- 左侧两个侧键：小一号的蓝灰胶囊，悬停时亮成强调色 ----
+					for(int s = 0; s < 2; s++)
+					{
+						const bool HoverSide = (HoverMask & (MOUSE_HOVER_SIDE1 << s)) != 0;
+						const float Sy = s_MouseSideY[s], Sh = s_MouseSideH[s];
+						const float SdSide = MouseDiagramRoundRectSdf(Lx, Ly, s_MouseSideX + s_MouseSideW * 0.5f, Sy + Sh * 0.5f,
+							s_MouseSideW * 0.5f, Sh * 0.5f, 5.5f);
+						if(SdSide >= 0.0f)
+							continue;
+						const float T = std::clamp((Ly - Sy) / Sh, 0.0f, 1.0f);
+						float SideCol[3] = {Lerp(0.27f, 0.17f, T), Lerp(0.37f, 0.25f, T), Lerp(0.52f, 0.37f, T)};
+						if(HoverSide)
+						{
+							SideCol[0] = Lerp(SideCol[0], AccR, 0.34f);
+							SideCol[1] = Lerp(SideCol[1], AccG, 0.34f);
+							SideCol[2] = Lerp(SideCol[2], AccB, 0.34f);
+							for(int c = 0; c < 3; c++)
+								SideCol[c] = Lerp(SideCol[c], 1.0f, 0.06f);
+						}
+						const float SideSheen = expf(-((Ly - Sy - 3.0f) / 4.5f) * ((Ly - Sy - 3.0f) / 4.5f));
+						for(int c = 0; c < 3; c++)
+							SideCol[c] += 0.05f * SideSheen;
+						MouseDiagramBlend(aFg, SideCol[0], SideCol[1], SideCol[2], 1.0f);
+						const float SideRim = std::clamp(1.05f + SdSide, 0.0f, 1.0f);
+						Paint(0.64f, 0.78f, 0.98f, SideRim * (HoverSide ? 0.72f : 0.42f));
+					}
+
+					// 机身不透明感 0.985；黑色投影只通过剩下的 1.5% 露出来
+					const float FgA = 0.985f;
+					SumR += aFg[0] * FgA;
+					SumG += aFg[1] * FgA;
+					SumB += aFg[2] * FgA;
+					SumA += FgA + BgA * (1.0f - FgA);
+				}
+			}
+
+			// ---- 9 个子样本预乘平均，再解预乘成直通 RGBA ----
+			const float Inv = 1.0f / (float)(SS * SS);
+			const float OutA = std::clamp(SumA * Inv, 0.0f, 1.0f);
+			uint8_t *p = Image.m_pData + ((size_t)Y * MOUSE_DIAGRAM_W + X) * 4;
+			if(OutA <= 0.0001f)
+			{
+				p[0] = p[1] = p[2] = p[3] = 0;
+				continue;
+			}
+			p[0] = (uint8_t)std::clamp((int)(std::clamp(SumR * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[1] = (uint8_t)std::clamp((int)(std::clamp(SumG * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[2] = (uint8_t)std::clamp((int)(std::clamp(SumB * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[3] = (uint8_t)std::clamp((int)(OutA * 255.0f + 0.5f), 0, 255);
+		}
+	}
+	return pGfx->LoadTextureRawMove(Image, 0);
+}
+
+// 按悬停掩码缓存；同一帧只画一张，最多 6 种实际状态
+static IGraphics::CTextureHandle MouseDiagramTexture(IGraphics *pGfx, int HoverMask)
+{
+	static IGraphics *s_pOwner = nullptr;
+	static IGraphics::CTextureHandle s_aTex[32];
+	static bool s_aReady[32] = {false};
+	if(s_pOwner != pGfx)
+	{
+		for(bool &Ready : s_aReady)
+			Ready = false;
+		for(IGraphics::CTextureHandle &Tex : s_aTex)
+			Tex = IGraphics::CTextureHandle();
+		s_pOwner = pGfx;
+	}
+	HoverMask &= 31;
+	if(!s_aReady[HoverMask])
+	{
+		s_aTex[HoverMask] = MouseDiagramMakeTexture(pGfx, HoverMask);
+		s_aReady[HoverMask] = true;
+	}
+	return s_aTex[HoverMask];
+}
+
+// ---------------------------------------------------------------------------
+// 键位页键盘示意图。原来每个键就是一个平涂圆角矩形，104 块灰板看起来又平又糊。
+// 现在每个键按像素 3×3 超采样烘焙成一张小贴图：深色键帽底座 + 略抬起的键面、
+// 顶部柔光/亮边、底部倒角和柔和投影，悬停时整颗键亮成强调色并带一点外发光。
+// 宽高相同的键共用同一张贴图（普通/悬停各一张），窗口改变后按新尺寸重新烘焙。
+// ---------------------------------------------------------------------------
+enum
+{
+	KEYCAP_DIAGRAM_SS = 3,
+	KEYCAP_DIAGRAM_PAD = 4,
+	KEYCAP_DIAGRAM_DEFAULT_H = 16,
+};
+
+static IGraphics::CTextureHandle KeycapDiagramMakeTexture(IGraphics *pGfx, int Width, int Height, bool Hover)
+{
+	const int SS = KEYCAP_DIAGRAM_SS;
+	const int TexW = Width + KEYCAP_DIAGRAM_PAD * 2;
+	const int TexH = Height + KEYCAP_DIAGRAM_PAD * 2;
+	const float KeyW = (float)Width, KeyH = (float)Height;
+	const float Cx = KeyW * 0.5f, Cy = KeyH * 0.5f;
+	const float BaseHalfW = KeyW * 0.5f - 0.15f, BaseHalfH = KeyH * 0.5f - 0.25f;
+	const float BaseCy = Cy - 0.05f;
+	// 键面：左右各让 0.75、顶部 0.15、底部留 2.25 的键帽侧壁
+	const float FaceY0 = 0.15f, FaceY1 = KeyH - 2.25f;
+	const float FaceX0 = 0.75f, FaceX1 = KeyW - 0.75f;
+	const float FaceCx = (FaceX0 + FaceX1) * 0.5f, FaceCy = (FaceY0 + FaceY1) * 0.5f;
+	const float FaceHalfW = (FaceX1 - FaceX0) * 0.5f, FaceHalfH = (FaceY1 - FaceY0) * 0.5f;
+	const float AccR = 0.38f, AccG = 0.86f, AccB = 0.94f;
+	auto Lerp = [](float A, float B, float T) { return A + (B - A) * T; };
+
+	CImageInfo Image;
+	Image.m_Width = TexW;
+	Image.m_Height = TexH;
+	Image.m_Format = CImageInfo::FORMAT_RGBA;
+	Image.Allocate();
+
+	for(int Y = 0; Y < TexH; Y++)
+	{
+		for(int X = 0; X < TexW; X++)
+		{
+			float SumR = 0.0f, SumG = 0.0f, SumB = 0.0f, SumA = 0.0f;
+			for(int Sy = 0; Sy < SS; Sy++)
+			{
+				const float Ly = ((float)(Y * SS + Sy) + 0.5f) / (float)SS - (float)KEYCAP_DIAGRAM_PAD;
+				for(int Sx = 0; Sx < SS; Sx++)
+				{
+					const float Lx = ((float)(X * SS + Sx) + 0.5f) / (float)SS - (float)KEYCAP_DIAGRAM_PAD;
+
+					// 键帽外的背景：向下偏移 1.15 的柔和投影；悬停键再加一圈青色外发光
+					const float SdShadow = MouseDiagramRoundRectSdf(Lx, Ly - 1.15f, Cx, BaseCy, BaseHalfW, BaseHalfH, 3.4f);
+					float BgA = std::clamp(0.5f - SdShadow / 2.2f, 0.0f, 1.0f) * 0.42f;
+					const float SdBase = MouseDiagramRoundRectSdf(Lx, Ly, Cx, BaseCy, BaseHalfW, BaseHalfH, 3.4f);
+					if(Hover)
+					{
+						const float T = std::clamp((SdBase - 0.8f) / 2.8f, 0.0f, 1.0f);
+						BgA = std::max(BgA, (1.0f - T * T * (3.0f - 2.0f * T)) * 0.26f);
+					}
+					if(SdBase >= 0.0f)
+					{
+						// 投影是半透明黑，悬停外发光是强调色（都是预乘）
+						if(Hover)
+						{
+							SumR += AccR * BgA;
+							SumG += AccG * BgA;
+							SumB += AccB * BgA;
+						}
+						SumA += BgA;
+						continue;
+					}
+
+					// ---- 键帽底座（侧壁）：上亮下暗 ----
+					const float T = std::clamp(Ly / KeyH, 0.0f, 1.0f);
+					const float BaseTop[3] = {Hover ? 0.16f : 0.205f, Hover ? 0.40f : 0.255f, Hover ? 0.52f : 0.335f};
+					const float BaseBot[3] = {Hover ? 0.075f : 0.085f, Hover ? 0.22f : 0.115f, Hover ? 0.32f : 0.17f};
+					const float BaseRim[3] = {Hover ? 0.72f : 0.56f, Hover ? 0.96f : 0.68f, Hover ? 1.0f : 0.84f};
+					float Color[3];
+					for(int c = 0; c < 3; c++)
+						Color[c] = Lerp(BaseTop[c], BaseBot[c], T);
+					const float Depth = -SdBase;
+					const float Rim = std::clamp(1.05f - Depth, 0.0f, 1.0f);
+					const float RimW = Rim * (0.42f + 0.22f * (1.0f - T));
+					for(int c = 0; c < 3; c++)
+						Color[c] = Lerp(Color[c], BaseRim[c] * (1.0f - 0.45f * T), RimW);
+
+					// ---- 抬起的键面：渐变 + 顶部柔光 + 底部内阴影 + 细亮边 ----
+					const float SdFace = MouseDiagramRoundRectSdf(Lx, Ly, FaceCx, FaceCy, FaceHalfW, FaceHalfH, 2.9f);
+					if(SdFace < 0.0f)
+					{
+						const float Ft = std::clamp((Ly - FaceY0) / (FaceY1 - FaceY0), 0.0f, 1.0f);
+						const float FaceTop[3] = {Hover ? 0.30f : 0.245f, Hover ? 0.66f : 0.305f, Hover ? 0.78f : 0.395f};
+						const float FaceBot[3] = {Hover ? 0.14f : 0.14f, Hover ? 0.42f : 0.185f, Hover ? 0.56f : 0.25f};
+						const float FaceRimTop[3] = {Hover ? 0.83f : 0.63f, Hover ? 0.98f : 0.74f, Hover ? 1.0f : 0.90f};
+						const float FaceRimBot[3] = {Hover ? 0.40f : 0.35f, Hover ? 0.74f : 0.43f, Hover ? 0.86f : 0.56f};
+						for(int c = 0; c < 3; c++)
+							Color[c] = Lerp(FaceTop[c], FaceBot[c], Ft);
+						// 顶部柔光
+						const float Sheen = expf(-((Ly - 3.3f) / 3.2f) * ((Ly - 3.3f) / 3.2f));
+						for(int c = 0; c < 3; c++)
+							MouseDiagramBlend(Color, 0.78f, 0.86f, 1.0f, 0.09f * Sheen);
+						// 靠近底边的倒角阴影
+						const float BotShadow = powf(std::clamp((Ly - (FaceY1 - 3.0f)) / 3.0f, 0.0f, 1.0f), 1.6f);
+						for(int c = 0; c < 3; c++)
+							MouseDiagramBlend(Color, 0.03f, 0.045f, 0.07f, 0.28f * BotShadow);
+						// 键面外沿亮边
+						const float FaceDepth = -SdFace;
+						const float FaceRim = std::clamp(1.0f - FaceDepth, 0.0f, 1.0f);
+						const float FaceRimW = FaceRim * (Hover ? (0.78f - 0.30f * Ft) : (0.52f - 0.26f * Ft));
+						for(int c = 0; c < 3; c++)
+						{
+							const float RimC = Lerp(FaceRimTop[c], FaceRimBot[c], Ft);
+							Color[c] = Lerp(Color[c], RimC, FaceRimW);
+						}
+						// 亮边里面一道很淡的顶部反光
+						const float Glint = expf(-((FaceDepth - 1.5f) / 0.75f) * ((FaceDepth - 1.5f) / 0.75f)) * std::clamp(1.0f - (Ly - FaceY0) / 6.0f, 0.0f, 1.0f);
+						const float GlintW = (Hover ? 0.08f : 0.055f) * Glint;
+						for(int c = 0; c < 3; c++)
+							MouseDiagramBlend(Color, 0.80f, 0.90f, 1.0f, GlintW);
+					}
+
+					// 键帽不透明
+					SumR += Color[0];
+					SumG += Color[1];
+					SumB += Color[2];
+					SumA += 1.0f;
+				}
+			}
+			const float Inv = 1.0f / (float)(SS * SS);
+			const float OutA = std::clamp(SumA * Inv, 0.0f, 1.0f);
+			uint8_t *p = Image.m_pData + ((size_t)Y * TexW + X) * 4;
+			if(OutA <= 0.0001f)
+			{
+				p[0] = p[1] = p[2] = p[3] = 0;
+				continue;
+			}
+			p[0] = (uint8_t)std::clamp((int)(std::clamp(SumR * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[1] = (uint8_t)std::clamp((int)(std::clamp(SumG * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[2] = (uint8_t)std::clamp((int)(std::clamp(SumB * Inv / OutA, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255);
+			p[3] = (uint8_t)std::clamp((int)(OutA * 255.0f + 0.5f), 0, 255);
+		}
+	}
+	return pGfx->LoadTextureRawMove(Image, 0);
+}
+
+struct SKeycapDiagramTexture
+{
+	int m_Width;
+	int m_Height;
+	bool m_Hover;
+	IGraphics::CTextureHandle m_Tex;
+};
+
+// 按「像素宽高 + 是否悬停」缓存，同尺寸的键共用；窗口宽度变化后旧的会慢慢淘汰
+static IGraphics::CTextureHandle KeycapDiagramTexture(IGraphics *pGfx, int Width, int Height, bool Hover)
+{
+	static IGraphics *s_pOwner = nullptr;
+	static std::vector<SKeycapDiagramTexture> s_vCache;
+	if(s_pOwner != pGfx)
+	{
+		s_vCache.clear();
+		s_pOwner = pGfx;
+	}
+	for(const SKeycapDiagramTexture &Entry : s_vCache)
+		if(Entry.m_Width == Width && Entry.m_Height == Height && Entry.m_Hover == Hover)
+			return Entry.m_Tex;
+	if(s_vCache.size() >= 512)
+		s_vCache.clear();
+	SKeycapDiagramTexture Entry;
+	Entry.m_Width = Width;
+	Entry.m_Height = Height;
+	Entry.m_Hover = Hover;
+	Entry.m_Tex = KeycapDiagramMakeTexture(pGfx, Width, Height, Hover);
+	s_vCache.push_back(Entry);
+	return Entry.m_Tex;
+}
+
 // 「其他」设置页：四个分类用顶部标签切换，每个分类各自铺卡片，
 // 不再把所有功能全挤在同一页里。
 void CMenus::RenderSettingsOther(CUIRect MainView)
 {
+	// 粘土控件：本页整页换皮，开关每帧由 CMenus::RenderSettings 复位
+	Ui()->m_ClayControls = true;
+
 	CUIRect Label;
 
 	MainView.HSplitTop(30.0f, &Label, &MainView);
@@ -170,7 +720,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	static bool s_aWaitingKey[7];
 	static CButtonContainer s_aTabButtons[7];
 	const char *apTabNames[] = {"外观", "跟随", "社交", "显示", "按键", "灵动岛", "更新"};
-	const ColorRGBA aTabColors[] = {
+	ColorRGBA aTabColors[] = {
 		ColorRGBA(0.42f, 0.62f, 1.00f, 1.0f), // 外观：蓝
 		ColorRGBA(0.44f, 0.90f, 0.62f, 1.0f), // 跟随：绿
 		ColorRGBA(1.00f, 0.68f, 0.36f, 1.0f), // 社交：橙
@@ -196,17 +746,34 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			const bool Selected = s_Tab == i;
 				if(Selected)
 				{
-					// 选中态是一颗实心彩块：底色压深 14% 保证白字可读，再叠强边光做厚度
-					// （原来的 0.22 半透明 + 底部 3px 下划线在大 tab 上像一块没上完色的平片）
-					Tab.Draw(ColorRGBA(aTabColors[i].r * 0.86f, aTabColors[i].g * 0.86f, aTabColors[i].b * 0.86f, 0.97f), IGraphics::CORNER_ALL, 10.0f);
-					DrawClayButtonStrong(Graphics(), Tab, 10.0f);
+					if(UiClayIsDefault())
+					{
+						// 默认页保留按分类的彩虹色：选中态是一颗实心彩块，再叠强边光做厚度。
+						Tab.Draw(ColorRGBA(aTabColors[i].r * 0.86f, aTabColors[i].g * 0.86f, aTabColors[i].b * 0.86f, 0.97f), IGraphics::CORNER_ALL, 10.0f);
+						DrawClayButtonStrong(Graphics(), Tab, 10.0f);
+					}
+					else
+					{
+						// 自定义主题下统一走主题主色：深色玻璃托底 + 主色上亮下暗的渐变，文字始终白色。
+						Tab.Draw(UiClayBaseShade(0.80f, 0.97f), IGraphics::CORNER_ALL, 10.0f);
+						Tab.Draw4(UiClayAccent(0.42f), UiClayAccent(0.42f), UiClayAccent(0.24f), UiClayAccent(0.24f), IGraphics::CORNER_ALL, 10.0f);
+						DrawClayButtonStrong(Graphics(), Tab, 10.0f);
+					}
 				}
 			else
 			{
-				Tab.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.11f : 0.05f), IGraphics::CORNER_ALL, 10.0f);
+				if(UiClayIsDefault())
+				{
+					Tab.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.11f : 0.05f), IGraphics::CORNER_ALL, 10.0f);
+				}
+				else
+				{
+					Tab.Draw(UiClayBaseShade(0.62f, Hovered ? 0.92f : 0.72f), IGraphics::CORNER_ALL, 10.0f);
+					Tab.Draw(UiClayAccent(Hovered ? 0.22f : 0.06f), IGraphics::CORNER_ALL, 10.0f);
+				}
 				DrawClayButton(Graphics(), Tab, 10.0f);
 			}
-			TextRender()->TextColor(Selected ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(Hovered ? 0.92f : 0.70f, Hovered ? 0.95f : 0.74f, 1.0f, 1.0f));
+			TextRender()->TextColor(Selected ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : (UiClayIsDefault() ? ColorRGBA(Hovered ? 0.92f : 0.70f, Hovered ? 0.95f : 0.74f, 1.0f, 1.0f) : UiClayLightText(Hovered ? 0.98f : 0.78f)));
 			Ui()->DoLabel(&Tab, apTabNames[i], 15.0f, TEXTALIGN_MC);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 		}
@@ -239,7 +806,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	float ColRightY = ColRight.y;
 
 	// 当前分类的主色：卡片描边、标题竖条、标签下划线都用它
-	ColorRGBA Accent = aTabColors[s_Tab];
+	ColorRGBA Accent = UiClayIsDefault() ? aTabColors[s_Tab] : UiClayAccent();
 
 	// 卡片：一圈半透明描边 + 深色玻璃底板 + 顶部极淡高光 + 标题前的强调竖条
 	const float CARD_MARGIN = 12.0f;
@@ -257,7 +824,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		Card.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 		CUIRect Fill = Card;
 		Fill.Margin(1.5f, &Fill);
-		Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+		Fill.Draw(UiClayBaseShade(0.46f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
 		DrawGlassPanel(Graphics(), Fill, 14.5f);
 
 		Card.Margin(CARD_MARGIN, &Card);
@@ -287,7 +854,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			Panel.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.30f), IGraphics::CORNER_ALL, 16.0f);
 			CUIRect Fill = Panel;
 			Fill.Margin(1.5f, &Fill);
-			Fill.Draw(ColorRGBA(0.05f, 0.06f, 0.09f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
+			Fill.Draw(UiClayBaseShade(0.46f, 0.94f), IGraphics::CORNER_ALL, 14.5f);
 			DrawGlassPanel(Graphics(), Fill, 15.0f);
 			Fill.Margin(12.0f, &Fill);
 			RenderContent(Fill);
@@ -349,6 +916,16 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 	if(s_Tab == 0)
 	{
 		Accent = aTabColors[0];
+
+	// ---- 观战者名单：只控制右侧 HUD 是否显示名单，人数眼睛沿用原有开关 ----
+	DrawCard("观战者名单", 20.0f, [&](CUIRect Content) {
+		CUIRect Row;
+		Content.HSplitTop(20.0f, &Row, &Content);
+		if(DoButton_CheckBox(&g_Config.m_ClWatchersShow, "在右侧显示当前观战者名单", g_Config.m_ClWatchersShow, &Row))
+		{
+			g_Config.m_ClWatchersShow ^= 1;
+		}
+	});
 
 	// ---- 卡片 1：自动切换皮肤（皮肤轮换在同一张卡里，列表自己有滚动） ----
 	const float SKIN_VIEW_HEIGHT = 240.0f;
@@ -503,7 +1080,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 	// ---- 卡片：自动化 · 锤击复制 ----
 	{
-		const float HammerHeight = 5.0f + 20.0f;
+		const float HammerHeight = (5.0f + 20.0f);
 		DrawCard("复制", HammerHeight, [&](CUIRect Content) {
 			CUIRect Row;
 			Content.HSplitTop(5.0f, nullptr, &Content);
@@ -513,6 +1090,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 		});
 	}
+
 
 	}
 	if(s_Tab == 1)
@@ -1298,7 +1876,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 					// 光晕厚薄/亮度：0 看不见，100 最亮最宽（层数不变，不影响帧率）
 					Content.HSplitTop(5.0f, nullptr, &Content);
 					Content.HSplitTop(20.0f, &Row, &Content);
-					Ui()->DoScrollbarOption(&g_Config.m_ClIslandGlowStrength, &g_Config.m_ClIslandGlowStrength, &Row, "呼吸灯强度", 0, 100, &CUi::ms_LinearScrollbarScale, 0u, "%");
+					Ui()->DoScrollbarOption(&g_Config.m_ClIslandGlowStrength, &g_Config.m_ClIslandGlowStrength, &Row, "呼吸灯范围", 0, 100, &CUi::ms_LinearScrollbarScale, 0u, "%");
 				}
 				else
 				{
@@ -1409,7 +1987,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
-			{"20.6.6", {"新增快捷饼：按住快捷饼键打开圆盘，可装配常用动作并拖拽换位、拖出清空", "新增智能钩：按范围和角度选择无遮挡目标，支持锁定、上半圆和 KOG 冻结筛选", "自动切锤升级：按真实命中范围选目标、武器保护名单与预切；新增观战者名单", "新增六套界面主题色、标准键盘与鼠标图；网易云官方双语歌词与切换过渡"}},
+			{"20.6.6", {"快捷饼：圆润新外观、点击即生效、可拖动换位与清空；新增「点击执行 / 滑到即用」两种触发方式", "键盘与鼠标示意图：标准104键布局，键帽柔和立体、悬停高亮", "设置页新增六套界面主题色，也可在右下角色盘切换；其他页外观随之统一", "新增观战者名单与开关；快捷饼默认半径加大，观战名单可一眼看清"}},
 			{"20.6.5", {"设置页换粘土质感：卡片、通栏、弹窗、分类标签、按钮统一四边柔光与顶亮底暗", "记分板同套粘土：主面板、旁观者、键位帽与顶部柔光带，选中行与悬停行改为实体高亮", "按 Tab 开关记分板加滑入滑出过渡", "修记分板面板沿对角线撕出暗缝：四边形顶点纹理坐标改为顺时针顺序"}},
 			{"20.6.4", {"修胶囊贴图底色被乘成黑：有色胶囊（按钮玻璃高光、歌词胶囊）现在显示真实颜色", "封面外圈与播放键加光斑辉光：加法叠一层柔光，不走离屏后处理，开销可忽略", "歌词随开关从中间摊开、消失时向两侧收拢；收起动画不再先出框后出进度条", "退出或重启音乐软件后，歌词与辉光按时收起，不再残留在屏幕上"}},
 			{"20.6.3", {"呼吸光晕改为按当前范围实时烘焙，修范围拉小时光晕被压成一条矩形", "修岛体 1px 高光描边被画成半透明黑，大范围时两侧出现一道暗线", "「呼吸灯强度」改名「呼吸灯范围」：只改光晕厚度，不改亮度"}},
@@ -1466,7 +2044,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		Accent = aTabColors[4];
 
 		// 点某个键 -> 弹出该键的绑定；弹窗打开时屏蔽下面的按钮，避免一次点击触发两处
-		static CButtonContainer s_aKeyCapButtons[6][24];
+		static CButtonContainer s_aKeyCapButtons[6][32];
 		static CButtonContainer s_aMouseButtons[5];
 			const bool PopupOpen = s_PopupKey >= KEY_FIRST && s_PopupKey < KEY_LAST;
 
@@ -1498,7 +2076,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				Body.HSplitTop(5.0f, nullptr, &Body);
 
 				CUIRect KeyArea, MouseArea;
-				Body.VSplitRight(92.0f, &KeyArea, &MouseArea);
+				Body.VSplitRight(100.0f, &KeyArea, &MouseArea);
 				KeyArea.VSplitRight(10.0f, &KeyArea, nullptr);
 
 				struct SKeyCap
@@ -1506,55 +2084,67 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 					const char *m_pLabel;
 					int m_Code;
 					float m_Units;
+					int m_Rows = 1; // 跨行的大键（小键盘 + / Enter）
 				};
 				struct SKeyRowDef
 				{
 					const SKeyCap *m_pCaps;
 					int m_Num;
 				};
-				// 每行总宽 23 个单位：主键区 15 + 间隔 0.5 + 导航区 3 + 间隔 0.5 + 小键盘 4
+				// 标准全尺寸（104 键 ANSI）布局，每行总宽 23 个单位：
+				// 主键区 15 + 间隔 0.5 + 导航区 3 + 间隔 0.5 + 小键盘 4。
+				// 功能键按 ESC | F1-F4 | F5-F8 | F9-F12 分组；导航区上三键是 PrintScreen/ScrollLock/Pause，
+				// 编辑区 6 键按真实键盘排成两行；小键盘 + 和 Enter 跨两行，方向键与编辑区列对齐。
 				static const SKeyCap s_aR0[] = {
-					{"ESC", KEY_ESCAPE, 1.6f},
-					{"F1", KEY_F1, 0.85f}, {"F2", KEY_F1 + 1, 0.85f}, {"F3", KEY_F1 + 2, 0.85f}, {"F4", KEY_F1 + 3, 0.85f}, {"F5", KEY_F1 + 4, 0.85f}, {"F6", KEY_F1 + 5, 0.85f}, {"F7", KEY_F1 + 6, 0.85f}, {"F8", KEY_F1 + 7, 0.85f}, {"F9", KEY_F1 + 8, 0.85f}, {"F10", KEY_F1 + 9, 0.85f}, {"F11", KEY_F1 + 10, 0.85f}, {"F12", KEY_F1 + 11, 0.85f},
-					{nullptr, -1, 3.7f},
-					{"INS", KEY_INSERT, 1.0f}, {"HOM", KEY_HOME, 1.0f}, {"PGU", KEY_PAGEUP, 1.0f},
+					{"ESC", KEY_ESCAPE, 1.0f},
+					{nullptr, -1, 1.0f},
+					{"F1", KEY_F1, 1.0f}, {"F2", KEY_F1 + 1, 1.0f}, {"F3", KEY_F1 + 2, 1.0f}, {"F4", KEY_F1 + 3, 1.0f},
 					{nullptr, -1, 0.5f},
-					{"NUM", KEY_NUMLOCKCLEAR, 1.0f}, {"K/", KEY_KP_DIVIDE, 1.0f}, {"K*", KEY_KP_MULTIPLY, 1.0f}, {"K-", KEY_KP_MINUS, 1.0f},
+					{"F5", KEY_F1 + 4, 1.0f}, {"F6", KEY_F1 + 5, 1.0f}, {"F7", KEY_F1 + 6, 1.0f}, {"F8", KEY_F1 + 7, 1.0f},
+					{nullptr, -1, 0.5f},
+					{"F9", KEY_F1 + 8, 1.0f}, {"F10", KEY_F1 + 9, 1.0f}, {"F11", KEY_F1 + 10, 1.0f}, {"F12", KEY_F1 + 11, 1.0f},
+					{nullptr, -1, 0.5f},
+					{"PRTSC", KEY_PRINTSCREEN, 1.0f}, {"SCRLK", KEY_SCROLLLOCK, 1.0f}, {"PAUSE", KEY_PAUSE, 1.0f},
+					{nullptr, -1, 0.5f},
+					{"NUM", KEY_NUMLOCKCLEAR, 1.0f}, {"/", KEY_KP_DIVIDE, 1.0f}, {"*", KEY_KP_MULTIPLY, 1.0f}, {"-", KEY_KP_MINUS, 1.0f},
 				};
 				static const SKeyCap s_aR1[] = {
 					{"`", KEY_GRAVE, 1.0f}, {"1", KEY_1, 1.0f}, {"2", KEY_1 + 1, 1.0f}, {"3", KEY_1 + 2, 1.0f}, {"4", KEY_1 + 3, 1.0f}, {"5", KEY_1 + 4, 1.0f}, {"6", KEY_1 + 5, 1.0f}, {"7", KEY_1 + 6, 1.0f}, {"8", KEY_1 + 7, 1.0f}, {"9", KEY_1 + 8, 1.0f}, {"0", KEY_0, 1.0f},
 					{"-", KEY_MINUS, 1.0f}, {"=", KEY_EQUALS, 1.0f}, {"BKSP", KEY_BACKSPACE, 2.0f},
 					{nullptr, -1, 0.5f},
-					{"DEL", KEY_DELETE, 1.0f}, {"END", KEY_END, 1.0f}, {"PGD", KEY_PAGEDOWN, 1.0f},
+					{"INS", KEY_INSERT, 1.0f}, {"HOME", KEY_HOME, 1.0f}, {"PGUP", KEY_PAGEUP, 1.0f},
 					{nullptr, -1, 0.5f},
-					{"K7", KEY_KP_7, 1.0f}, {"K8", KEY_KP_8, 1.0f}, {"K9", KEY_KP_9, 1.0f}, {"K+", KEY_KP_PLUS, 1.0f},
+					{"7", KEY_KP_7, 1.0f}, {"8", KEY_KP_8, 1.0f}, {"9", KEY_KP_9, 1.0f}, {"+", KEY_KP_PLUS, 1.0f, 2},
 				};
 				static const SKeyCap s_aR2[] = {
 					{"TAB", KEY_TAB, 1.5f}, {"Q", KEY_Q, 1.0f}, {"W", KEY_W, 1.0f}, {"E", KEY_E, 1.0f}, {"R", KEY_R, 1.0f}, {"T", KEY_T, 1.0f}, {"Y", KEY_Y, 1.0f}, {"U", KEY_U, 1.0f}, {"I", KEY_I, 1.0f}, {"O", KEY_O, 1.0f}, {"P", KEY_P, 1.0f},
 					{"[", KEY_LEFTBRACKET, 1.0f}, {"]", KEY_RIGHTBRACKET, 1.0f}, {"\\", KEY_BACKSLASH, 1.5f},
-					{nullptr, -1, 4.0f},
-					{"K4", KEY_KP_4, 1.0f}, {"K5", KEY_KP_5, 1.0f}, {"K6", KEY_KP_6, 1.0f},
+					{nullptr, -1, 0.5f},
+					{"DEL", KEY_DELETE, 1.0f}, {"END", KEY_END, 1.0f}, {"PGDN", KEY_PAGEDOWN, 1.0f},
+					{nullptr, -1, 0.5f},
+					{"4", KEY_KP_4, 1.0f}, {"5", KEY_KP_5, 1.0f}, {"6", KEY_KP_6, 1.0f},
 					{nullptr, -1, 1.0f},
 				};
 				static const SKeyCap s_aR3[] = {
 					{"CAPS", KEY_CAPSLOCK, 1.75f}, {"A", KEY_A, 1.0f}, {"S", KEY_S, 1.0f}, {"D", KEY_D, 1.0f}, {"F", KEY_F, 1.0f}, {"G", KEY_G, 1.0f}, {"H", KEY_H, 1.0f}, {"J", KEY_J, 1.0f}, {"K", KEY_K, 1.0f}, {"L", KEY_L, 1.0f},
 					{";", KEY_SEMICOLON, 1.0f}, {"'", KEY_APOSTROPHE, 1.0f}, {"ENTER", KEY_RETURN, 2.25f},
 					{nullptr, -1, 4.0f},
-					{"K1", KEY_KP_1, 1.0f}, {"K2", KEY_KP_2, 1.0f}, {"K3", KEY_KP_3, 1.0f}, {"KENT", KEY_KP_ENTER, 1.0f},
+					{"1", KEY_KP_1, 1.0f}, {"2", KEY_KP_2, 1.0f}, {"3", KEY_KP_3, 1.0f}, {"ENTER", KEY_KP_ENTER, 1.0f, 2},
 				};
 				static const SKeyCap s_aR4[] = {
 					{"SHIFT", KEY_LSHIFT, 2.25f}, {"Z", KEY_Z, 1.0f}, {"X", KEY_X, 1.0f}, {"C", KEY_C, 1.0f}, {"V", KEY_V, 1.0f}, {"B", KEY_B, 1.0f}, {"N", KEY_N, 1.0f}, {"M", KEY_M, 1.0f},
 					{",", KEY_COMMA, 1.0f}, {".", KEY_PERIOD, 1.0f}, {"/", KEY_SLASH, 1.0f}, {"SHIFT", KEY_RSHIFT, 2.75f},
 					{nullptr, -1, 1.5f}, {"UP", KEY_UP, 1.0f},
 					{nullptr, -1, 1.5f},
-					{"K0", KEY_KP_0, 2.0f}, {"K.", KEY_KP_PERIOD, 1.0f},
+					{"0", KEY_KP_0, 2.0f}, {".", KEY_KP_PERIOD, 1.0f},
 					{nullptr, -1, 1.0f},
 				};
 				static const SKeyCap s_aR5[] = {
 					{"CTRL", KEY_LCTRL, 1.25f}, {"WIN", KEY_LGUI, 1.25f}, {"ALT", KEY_LALT, 1.25f}, {"SPACE", KEY_SPACE, 6.25f},
 					{"ALT", KEY_RALT, 1.25f}, {"WIN", KEY_RGUI, 1.25f}, {"MENU", KEY_APPLICATION, 1.25f}, {"CTRL", KEY_RCTRL, 1.25f},
-					{nullptr, -1, 1.0f},
+					{nullptr, -1, 0.5f},
 					{"LEFT", KEY_LEFT, 1.0f}, {"DOWN", KEY_DOWN, 1.0f}, {"RIGHT", KEY_RIGHT, 1.0f},
+					{nullptr, -1, 4.5f},
 				};
 				static const SKeyRowDef s_aRows[] = {
 					{s_aR0, (int)(sizeof(s_aR0) / sizeof(s_aR0[0]))},
@@ -1581,82 +2171,668 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 						Key.x = X;
 						Key.y = Y;
 						Key.w = UnitW * Cap.m_Units - 2.0f;
-						Key.h = 16.0f;
+						Key.h = (float)Cap.m_Rows * 18.0f - 2.0f;
 						const bool Hovered = Ui()->MouseHovered(&Key);
-						Key.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered && !PopupOpen ? 0.20f : 0.10f), IGraphics::CORNER_ALL, 4.0f);
+						const bool KeyHover = Hovered && !PopupOpen;
+						// 键帽贴图按整像素对齐绘制，避免落在线性采样半像素处又把边缘糊掉
+						const int DrawX = (int)(Key.x + 0.5f);
+						const int DrawY = (int)(Key.y + 0.5f);
+						const int DrawW = (int)(Key.w + 0.5f);
+						const int DrawH = (int)(Key.h + 0.5f);
+						IGraphics::CTextureHandle KeyTex = KeycapDiagramTexture(Graphics(), DrawW, DrawH, KeyHover);
+						Graphics()->BlendNormal();
+						Graphics()->WrapClamp();
+						Graphics()->TextureSet(KeyTex);
+						Graphics()->QuadsBegin();
+						Graphics()->QuadsSetSubset(0.0f, 0.0f, 1.0f, 1.0f);
+						Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+						IGraphics::CQuadItem KeyQuad((float)(DrawX - KEYCAP_DIAGRAM_PAD), (float)(DrawY - KEYCAP_DIAGRAM_PAD),
+							(float)(DrawW + KEYCAP_DIAGRAM_PAD * 2), (float)(DrawH + KEYCAP_DIAGRAM_PAD * 2));
+						Graphics()->QuadsDrawTL(&KeyQuad, 1);
+						Graphics()->QuadsEnd();
+						Graphics()->TextureClear();
+						Graphics()->WrapNormal();
 						if(!PopupOpen && (Ui()->DoButtonLogic(&s_aKeyCapButtons[r][k], 0, &Key, BUTTONFLAG_LEFT)))
 							s_PopupKey = Cap.m_Code;
-						TextRender()->TextColor(0.82f, 0.86f, 0.92f, 1.0f);
-						Ui()->DoLabel(&Key, Cap.m_pLabel, Cap.m_Units >= 1.6f ? 8.0f : 8.0f, TEXTALIGN_MC);
+						// 字对准「抬起的键面」中心（键面在贴图里上移了约 1px），悬停时提亮到纯白
+						CUIRect Label;
+						Label.x = (float)DrawX;
+						Label.y = (float)DrawY;
+						Label.w = (float)DrawW;
+						Label.h = (float)DrawH - 2.0f;
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+						if(!KeyHover)
+							TextRender()->TextColor(0.82f, 0.87f, 0.94f, 1.0f);
+						Ui()->DoLabel(&Label, Cap.m_pLabel, 8.0f, TEXTALIGN_MC);
 						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 						X += UnitW * Cap.m_Units;
 					}
 				}
 
-				// ---- 鼠标：两个侧键（X1 / X2）+ 左键 / 右键 / 滚轮 ----
-				CUIRect M = MouseArea;
-				M.h = 108.0f;
-				M.Draw(ColorRGBA(0.55f, 0.60f, 0.70f, 0.10f), IGraphics::CORNER_ALL, M.w / 4.0f);
-				CUIRect MBody = M;
-				MBody.Margin(1.5f, &MBody);
-				MBody.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.08f), IGraphics::CORNER_ALL, MBody.w / 4.0f);
-
-				CUIRect MouseButtons = M;
-				MouseButtons.x += 24.0f;
-				MouseButtons.w -= 24.0f;
-
-				const float BtnH = 34.0f;
-				CUIRect MLeft, MRight;
-				MLeft = MouseButtons;
-				MLeft.Margin(4.0f, &MLeft);
-				MLeft.w = MLeft.w / 2.0f - 2.0f;
-				MLeft.h = BtnH;
+				// ---- 鼠标：整张逐像素烘焙的贴图（轮廓、渐变、细缝、金属滚轮都有抗锯齿），悬停哪块就换哪张状态 ----
+				const float CanvasX = MouseArea.x + (MouseArea.w - (float)MOUSE_DIAGRAM_W) * 0.5f;
+				const float CanvasY = MouseArea.y - 2.0f;
+				const float MouseX = CanvasX + (float)MOUSE_DIAGRAM_BODY_X;
+				const float MouseY = CanvasY + (float)MOUSE_DIAGRAM_BODY_Y;
+				const float MouseCx = MouseX + (float)MOUSE_DIAGRAM_BODY_W * 0.5f;
+				CUIRect MLeft, MRight, MWheel, MSide1, MSide2;
+				// 命中区互不重叠：左右键之间给滚轮槽留出窄缝
+				MLeft.x = MouseX + 2.0f;
+				MLeft.y = MouseY + 1.0f;
+				MLeft.w = 30.5f;
+				MLeft.h = s_MouseSplitY - 1.0f;
 				MRight = MLeft;
-				MRight.x = MouseButtons.x + MouseButtons.w / 2.0f + 2.0f;
+				MRight.x = MouseCx + 9.5f;
+				MRight.w = 31.5f;
+				MWheel.x = MouseCx - 9.0f;
+				MWheel.y = MouseY + s_MouseSlotTop - 2.0f;
+				MWheel.w = 18.0f;
+				MWheel.h = s_MouseSlotH + 4.0f;
+				MSide1.x = MouseX + s_MouseSideX - 1.0f;
+				MSide1.y = MouseY + s_MouseSideY[0] - 1.0f;
+				MSide1.w = s_MouseSideW + 2.0f;
+				MSide1.h = s_MouseSideH[0] + 2.0f;
+				MSide2.x = MouseX + s_MouseSideX - 1.0f;
+				MSide2.y = MouseY + s_MouseSideY[1] - 1.0f;
+				MSide2.w = s_MouseSideW + 2.0f;
+				MSide2.h = s_MouseSideH[1] + 2.0f;
 
-				const bool LOver = Ui()->MouseHovered(&MLeft), ROver = Ui()->MouseHovered(&MRight);
-				MLeft.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, LOver && !PopupOpen ? 0.20f : 0.10f), IGraphics::CORNER_TL | IGraphics::CORNER_TR, 8.0f);
-				MRight.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, ROver && !PopupOpen ? 0.20f : 0.10f), IGraphics::CORNER_TL | IGraphics::CORNER_TR, 8.0f);
+				int MouseHover = 0;
+				if(!PopupOpen)
+				{
+					if(Ui()->MouseHovered(&MLeft))
+						MouseHover |= MOUSE_HOVER_LEFT;
+					if(Ui()->MouseHovered(&MRight))
+						MouseHover |= MOUSE_HOVER_RIGHT;
+					if(Ui()->MouseHovered(&MWheel))
+						MouseHover |= MOUSE_HOVER_WHEEL;
+					if(Ui()->MouseHovered(&MSide1))
+						MouseHover |= MOUSE_HOVER_SIDE1;
+					if(Ui()->MouseHovered(&MSide2))
+						MouseHover |= MOUSE_HOVER_SIDE2;
+				}
+
+				IGraphics::CTextureHandle MouseTex = MouseDiagramTexture(Graphics(), MouseHover);
+				Graphics()->BlendNormal();
+				Graphics()->WrapClamp();
+				Graphics()->TextureSet(MouseTex);
+				Graphics()->QuadsBegin();
+				Graphics()->QuadsSetSubset(0.0f, 0.0f, 1.0f, 1.0f);
+				Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+				IGraphics::CQuadItem MouseQuad(CanvasX, CanvasY, (float)MOUSE_DIAGRAM_W, (float)MOUSE_DIAGRAM_H);
+				Graphics()->QuadsDrawTL(&MouseQuad, 1);
+				Graphics()->QuadsEnd();
+				Graphics()->TextureClear();
+				Graphics()->WrapNormal();
+
 				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[0], 0, &MLeft, BUTTONFLAG_LEFT))
 					s_PopupKey = KEY_MOUSE_1;
 				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[1], 0, &MRight, BUTTONFLAG_LEFT))
 					s_PopupKey = KEY_MOUSE_2;
-
-				CUIRect Wheel;
-				Wheel.w = 9.0f;
-				Wheel.x = MouseButtons.x + MouseButtons.w / 2.0f - Wheel.w / 2.0f;
-				Wheel.h = 13.0f;
-				Wheel.y = M.y + BtnH + 4.0f - 6.0f;
-				const bool WOver = Ui()->MouseHovered(&Wheel);
-				Wheel.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, WOver && !PopupOpen ? 0.28f : 0.16f), IGraphics::CORNER_ALL, 4.0f);
-				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[2], 0, &Wheel, BUTTONFLAG_LEFT))
+				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[2], 0, &MWheel, BUTTONFLAG_LEFT))
 					s_PopupKey = KEY_MOUSE_3;
-
-				// 侧键：鼠标左侧那两个键（后退 / 前进），对应 KEY_MOUSE_4 / KEY_MOUSE_5
-				CUIRect Side1, Side2;
-				Side1.x = M.x + 3.0f;
-				Side1.w = 18.0f;
-				Side1.h = 30.0f;
-				Side1.y = M.y + 16.0f;
-				Side2 = Side1;
-				Side2.y = M.y + 56.0f;
-				const bool S1Over = Ui()->MouseHovered(&Side1), S2Over = Ui()->MouseHovered(&Side2);
-				Side1.Draw(ColorRGBA(0.55f, 0.75f, 1.0f, S1Over && !PopupOpen ? 0.34f : 0.16f), IGraphics::CORNER_ALL, 4.0f);
-				Side2.Draw(ColorRGBA(0.55f, 0.75f, 1.0f, S2Over && !PopupOpen ? 0.34f : 0.16f), IGraphics::CORNER_ALL, 4.0f);
-				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[3], 0, &Side1, BUTTONFLAG_LEFT))
+				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[3], 0, &MSide1, BUTTONFLAG_LEFT))
 					s_PopupKey = KEY_MOUSE_4;
-				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[4], 0, &Side2, BUTTONFLAG_LEFT))
+				if(!PopupOpen && Ui()->DoButtonLogic(&s_aMouseButtons[4], 0, &MSide2, BUTTONFLAG_LEFT))
 					s_PopupKey = KEY_MOUSE_5;
 
-				TextRender()->TextColor(0.82f, 0.86f, 0.92f, 1.0f);
-				Ui()->DoLabel(&MLeft, "左键", 9.0f, TEXTALIGN_MC);
-				Ui()->DoLabel(&MRight, "右键", 9.0f, TEXTALIGN_MC);
-				TextRender()->TextColor(0.55f, 0.75f, 1.0f, 1.0f);
-				Ui()->DoLabel(&Side1, "X1", 9.0f, TEXTALIGN_MC);
-				Ui()->DoLabel(&Side2, "X2", 9.0f, TEXTALIGN_MC);
+				TextRender()->TextColor(0.86f, 0.90f, 0.97f, 1.0f);
+				{
+					CUIRect L = MLeft, R = MRight;
+					L.h = 14.0f;
+					L.y = MouseY + s_MouseSplitY - 18.0f;
+					R.h = 14.0f;
+					R.y = L.y;
+					Ui()->DoLabel(&L, "左键", 8.5f, TEXTALIGN_MC);
+					Ui()->DoLabel(&R, "右键", 8.5f, TEXTALIGN_MC);
+				}
+				TextRender()->TextColor(0.72f, 0.85f, 1.0f, 1.0f);
+				Ui()->DoLabel(&MSide1, "X1", 7.5f, TEXTALIGN_MC);
+				Ui()->DoLabel(&MSide2, "X2", 7.5f, TEXTALIGN_MC);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+
+
 			});
 
+		// ---- 通栏卡片：快捷饼（左：饼预览 + 按键；右：卡片列表，点卡片在下面下拉出它的勾选项；按住拖进饼里装配） ----
+		{
+			static CButtonContainer s_aPieFuncButtons[32];
+			static CButtonContainer s_QuickPieKeyButton;
+			static CButtonContainer s_QuickPieKeyClearButton;
+			static CButtonContainer s_aPieTriggerButtons[2];
+			static bool s_bWaitingPieKey = false;
+			static int s_DragFunc = -1;
+			static bool s_DragMoved = false;
+			static vec2 s_DragStart = vec2(0.0f, 0.0f);
+			static int s_PieDragSlot = -1;
+			static bool s_PieDragMoved = false;
+			static vec2 s_PieDragStart = vec2(0.0f, 0.0f);
+			static char s_aOpenCard[32] = "";
+			static int s_SelectedFunc = -1;
+			static int s_PendingCard = -2;
+
+			const float PieSide = 180.0f;
+			const float PieRowH = 26.0f;
+			const float PieCellH = PieRowH + 6.0f;
+			const float PieLeftW = PieSide + 16.0f;
+			const int NumFuncs = CQuickPie::NumIds(); // 含 index 0 空槽
+			const int FuncCols = 4;
+
+			// 一级列表：空槽 + 独立功能（自杀）+ 设置页各卡片（按功能表里首次出现的顺序）
+			const char *apCardName[16];
+			int aCardPrimary[16];
+			int NumCards = 0;
+			for(int i = 1; i < NumFuncs && NumCards < 16; i++)
+			{
+				const char *pCard = CQuickPie::CardOfId(CQuickPie::IdAt(i));
+				if(pCard[0] == '\0')
+					continue;
+				bool Seen = false;
+				for(int k = 0; k < NumCards; k++)
+				{
+					if(str_comp(apCardName[k], pCard) == 0)
+					{
+						Seen = true;
+						break;
+					}
+				}
+				if(Seen)
+					continue;
+				apCardName[NumCards] = pCard;
+				aCardPrimary[NumCards] = i;
+				NumCards++;
+			}
+			int aCardCount[16];
+			for(int c = 0; c < NumCards; c++)
+				aCardCount[c] = 0;
+			for(int i = 1; i < NumFuncs; i++)
+			{
+				const char *pCard = CQuickPie::CardOfId(CQuickPie::IdAt(i));
+				for(int c = 0; c < NumCards; c++)
+				{
+					if(str_comp(apCardName[c], pCard) == 0)
+					{
+						aCardCount[c]++;
+						break;
+					}
+				}
+			}
+			const int SelfKillIdx = CQuickPie::IndexOfId("act.kill");
+			const bool CardOpen = s_aOpenCard[0] != '\0';
+
+			// 这个功能是不是已经在饼里（外环 6 格或内圈中心）
+			auto IsInPie = [&](const char *pId) {
+				if(pId == nullptr || pId[0] == '\0')
+					return false;
+				for(int k = 0; k < CQuickPie::NUM_OUTER; k++)
+				{
+					if(str_comp(CQuickPie::ConfiguredId(k), pId) == 0)
+						return true;
+				}
+				return str_comp(CQuickPie::ConfiguredId(CQuickPie::SLOT_CENTER), pId) == 0;
+			};
+			// 同一个功能只留一格：装配前先把别处的清掉
+			auto RemoveIdFromPie = [&](const char *pId) {
+				if(pId == nullptr || pId[0] == '\0')
+					return;
+				for(int k = 0; k < CQuickPie::NUM_OUTER; k++)
+				{
+					if(str_comp(CQuickPie::ConfiguredId(k), pId) == 0)
+						CQuickPie::SetConfiguredId(k, "");
+				}
+				if(str_comp(CQuickPie::ConfiguredId(CQuickPie::SLOT_CENTER), pId) == 0)
+					CQuickPie::SetConfiguredId(CQuickPie::SLOT_CENTER, "");
+			};
+
+			const int BaseCells = 2 + NumCards;
+			const int BaseRows = (BaseCells + FuncCols - 1) / FuncCols;
+			int OpenCount = 0;
+			if(CardOpen)
+			{
+				for(int i = 1; i < NumFuncs; i++)
+				{
+					if(str_comp(CQuickPie::CardOfId(CQuickPie::IdAt(i)), s_aOpenCard) == 0)
+						OpenCount++;
+				}
+			}
+			const int OpenRows = CardOpen ? (OpenCount + FuncCols - 1) / FuncCols : 0;
+			const float BaseGridH = PieCellH * (float)BaseRows;
+			const float OpenPanelH = CardOpen ? (8.0f + 18.0f + 6.0f + PieCellH * (float)OpenRows + 4.0f) : 0.0f;
+			const float FuncGridH = BaseGridH + OpenPanelH;
+			const float PieRightH = 20.0f + 8.0f + FuncGridH;
+			const float PieBodyH = std::max(PieSide + 8.0f + PieRowH * 2.0f + 6.0f, PieRightH);
+			const float PieCardH = 3.0f + 24.0f + 15.0f + 8.0f + PieBodyH;
+
+			DrawWidePanel(PieCardH, [&](CUIRect Content) {
+				CUIRect TitleRect, Body;
+				Content.HSplitTop(15.0f, &TitleRect, &Body);
+				Body.HSplitTop(8.0f, nullptr, &Body);
+				{
+					CUIRect Bar;
+					TitleRect.VSplitLeft(3.0f, &Bar, &TitleRect);
+					Bar.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.95f), IGraphics::CORNER_ALL, 2.0f);
+					TitleRect.VSplitLeft(6.0f, nullptr, &TitleRect);
+				}
+				TextRender()->TextColor(0.95f, 0.97f, 1.0f, 1.0f);
+				Ui()->DoLabel(&TitleRect, "快捷饼", 16.0f, TEXTALIGN_ML);
+				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+				const bool PieBound = CQuickPie::IsUsableKey(g_Config.m_ClQuickPieKey);
+				{
+					char aHint[160];
+					if(PieBound)
+					{
+						char aKey[32];
+						BindKeyLabel(aKey, sizeof(aKey), g_Config.m_ClQuickPieKey);
+						if(g_Config.m_ClQuickPieTrigger == CQuickPie::TRIGGER_HOVER)
+							str_format(aHint, sizeof(aHint), "按住 %s 开饼，滑到扇区上执行（绿色 = 已开启），Esc 关闭", aKey);
+						else
+							str_format(aHint, sizeof(aHint), "按住 %s 开饼，左键点击选择（绿色 = 已开启），Esc 关闭", aKey);
+					}
+					else
+						str_copy(aHint, "先在左下角给「按键」设一个键", sizeof(aHint));
+					TextRender()->TextColor(0.66f, 0.70f, 0.78f, 1.0f);
+					Ui()->DoLabel(&TitleRect, aHint, 10.0f, TEXTALIGN_MR);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+				}
+
+				CUIRect LeftCol, Divider, RightCol;
+				Body.VSplitLeft(PieLeftW, &LeftCol, &RightCol);
+				RightCol.VSplitLeft(1.0f, &Divider, &RightCol);
+				RightCol.VSplitLeft(16.0f, nullptr, &RightCol);
+				Divider.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.10f), IGraphics::CORNER_ALL, 0.0f);
+
+				// ---- 左边：饼预览（悬停高亮；拖着功能过来时高亮将要落进去的那格） ----
+				CUIRect Preview = LeftCol;
+				Preview.h = PieSide;
+				const vec2 PieCenter = vec2(Preview.x + Preview.w * 0.5f, Preview.y + Preview.h * 0.5f);
+				const float PieRadius = std::min(Preview.w, Preview.h) * 0.5f - 6.0f;
+				const float PieInner = PieRadius * std::clamp((float)g_Config.m_ClQuickPieInner / 100.0f, 0.20f, 0.60f);
+				const vec2 Mouse = vec2(Ui()->MouseX(), Ui()->MouseY());
+
+				// 鼠标落点属于哪个槽位：-1 = 不在饼上；饼心 = SLOT_CENTER
+				auto SlotAtMouse = [&](const vec2 &Pos, float ExtraRadius = 8.0f) -> int {
+					if(PieRadius <= 20.0f)
+						return -1;
+					const float DiffX = Pos.x - PieCenter.x;
+					const float DiffY = Pos.y - PieCenter.y;
+					const float Dist = sqrtf(DiffX * DiffX + DiffY * DiffY);
+					if(Dist > PieRadius + ExtraRadius)
+						return -1;
+					if(Dist <= PieInner)
+						return CQuickPie::SLOT_CENTER;
+					// 扇区中心分别是 0°/60°/…/300°，取方向最接近的那个
+					float Best = -2.0f;
+					int BestSlot = 0;
+					for(int i = 0; i < CQuickPie::NUM_OUTER; i++)
+					{
+						const vec2 Dir = direction(2.0f * pi / (float)CQuickPie::NUM_OUTER * (float)i);
+						const float Dot = Dist > 0.001f ? (DiffX * Dir.x + DiffY * Dir.y) / Dist : 1.0f;
+						if(Dot > Best)
+						{
+							Best = Dot;
+							BestSlot = i;
+						}
+					}
+					return BestSlot;
+				};
+
+				int HoverSlot = -1;
+				if(PieRadius > 20.0f && Ui()->MouseHovered(&Preview))
+					HoverSlot = SlotAtMouse(Mouse);
+				// 饼里已经有功能的槽位也能按住拖动：落到别的槽位就交换，拖出饼外就清空源槽。
+				if(s_PieDragSlot < 0 && s_DragFunc < 0 && !PopupOpen && HoverSlot >= 0 && Ui()->MouseButtonClicked(0))
+				{
+					if(CQuickPie::ConfiguredId(HoverSlot)[0] != '\0')
+					{
+						s_PieDragSlot = HoverSlot;
+						s_PieDragMoved = false;
+						s_PieDragStart = Mouse;
+					}
+				}
+				if(s_PieDragSlot >= 0 && distance(Mouse, s_PieDragStart) > 6.0f)
+					s_PieDragMoved = true;
+				// 从饼里拖出去时按绘制的圆边界判定，出圈就算「饼外」，不留 8px 容错。
+				const int DragSlot = s_DragFunc >= 0 ? SlotAtMouse(Mouse) : (s_PieDragSlot >= 0 ? SlotAtMouse(Mouse, 0.0f) : -1);
+				const int RawHighlightSlot = (s_DragFunc >= 0 || s_PieDragSlot >= 0) ? DragSlot : HoverSlot;
+				const int HighlightSlot = RawHighlightSlot == CQuickPie::SLOT_CENTER && !CQuickPie::CenterSlotEnabled() ? -1 : RawHighlightSlot;
+				CQuickPie::RenderPie(Graphics(), TextRender(), PieCenter, PieRadius, std::max(0.75f, (float)g_Config.m_ClQuickPieAlpha / 100.0f), HighlightSlot);
+
+				// ---- 左列上排：触发方式。点击确认 / 滑到扇区上立即执行 ----
+				{
+					CUIRect TriggerRow, LabelRect, ButtonsRect, Chip;
+					LeftCol.HSplitTop(PieSide, nullptr, &LeftCol);
+					LeftCol.HSplitTop(8.0f, nullptr, &LeftCol);
+					LeftCol.HSplitTop(PieRowH, &TriggerRow, &LeftCol);
+					LeftCol.HSplitTop(6.0f, nullptr, &LeftCol);
+					TriggerRow.VSplitLeft(54.0f, &LabelRect, &ButtonsRect);
+					TextRender()->TextColor(0.82f, 0.86f, 0.95f, 1.0f);
+					Ui()->DoLabel(&LabelRect, "触发方式", 12.0f, TEXTALIGN_ML);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+					const float ChipGap = 6.0f;
+					const float ChipW = (ButtonsRect.w - ChipGap) / 2.0f;
+					const char *apTriggerNames[2] = {"点击执行", "滑到即用"};
+					for(int i = 0; i < 2; i++)
+					{
+						ButtonsRect.VSplitLeft(ChipW, &Chip, &ButtonsRect);
+						if(i == 0)
+							ButtonsRect.VSplitLeft(ChipGap, nullptr, &ButtonsRect);
+						const bool On = g_Config.m_ClQuickPieTrigger == i;
+						const bool Hovered = Ui()->MouseHovered(&Chip);
+						if(!PopupOpen && Ui()->DoButtonLogic(&s_aPieTriggerButtons[i], i, &Chip, BUTTONFLAG_LEFT))
+						{
+							g_Config.m_ClQuickPieTrigger = i;
+							if(i == CQuickPie::TRIGGER_HOVER)
+							{
+								// 滑到即用只开放外圈六格；中心槽必须留空，且不能继续显示旧的装配。
+								g_Config.m_ClQuickPieCenter[0] = '\0';
+								s_SelectedFunc = -1;
+								s_DragFunc = -1;
+								s_PieDragSlot = -1;
+							}
+						}
+						if(On)
+						{
+							Chip.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.96f), IGraphics::CORNER_ALL, 7.0f);
+							DrawClayButtonStrong(Graphics(), Chip, 7.0f);
+						}
+						else
+						{
+							Chip.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.12f : 0.05f), IGraphics::CORNER_ALL, 7.0f);
+							DrawClayButton(Graphics(), Chip, 7.0f);
+						}
+						TextRender()->TextColor(On ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(0.76f, 0.80f, 0.88f, 1.0f));
+						Ui()->DoLabel(&Chip, apTriggerNames[i], 10.5f, TEXTALIGN_MC);
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+					}
+				}
+
+				// ---- 左下角：开饼按键（点一下改键；绑上以后右边出 ×） ----
+				{
+					CUIRect Row, NameRect, BtnRect, ClearRect;
+					LeftCol.HSplitTop(PieRowH, &Row, &LeftCol);
+					Row.VSplitLeft(40.0f, &NameRect, &BtnRect);
+					TextRender()->TextColor(0.82f, 0.86f, 0.95f, 1.0f);
+					Ui()->DoLabel(&NameRect, "按键", 12.0f, TEXTALIGN_ML);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+					char aBtnLabel[96];
+					if(s_bWaitingPieKey)
+						str_copy(aBtnLabel, "按下按键…（Esc 取消）", sizeof(aBtnLabel));
+					else if(PieBound)
+					{
+						BindKeyLabel(aBtnLabel, sizeof(aBtnLabel), g_Config.m_ClQuickPieKey);
+						str_append(aBtnLabel, "（点击改键）", sizeof(aBtnLabel));
+					}
+					else
+						str_copy(aBtnLabel, "未绑定（点击设置）", sizeof(aBtnLabel));
+
+					if(PieBound && !s_bWaitingPieKey)
+					{
+						BtnRect.VSplitRight(24.0f, &BtnRect, &ClearRect);
+						BtnRect.VSplitRight(6.0f, &BtnRect, nullptr);
+					}
+
+					if(!PopupOpen && DoButton_Menu(&s_QuickPieKeyButton, aBtnLabel, s_bWaitingPieKey ? 1 : 0, &BtnRect))
+						s_bWaitingPieKey = !s_bWaitingPieKey;
+
+					if(PieBound && !s_bWaitingPieKey)
+					{
+						const bool Hovered = Ui()->MouseHovered(&ClearRect);
+						if(Ui()->DoButtonLogic(&s_QuickPieKeyClearButton, 0, &ClearRect, BUTTONFLAG_LEFT))
+							g_Config.m_ClQuickPieKey = 0;
+						ClearRect.Draw(ColorRGBA(1.0f, 0.42f, 0.42f, Hovered ? 0.34f : 0.18f), IGraphics::CORNER_ALL, 5.0f);
+						TextRender()->TextColor(1.0f, 0.86f, 0.86f, Hovered ? 1.0f : 0.85f);
+						Ui()->DoLabel(&ClearRect, "×", 15.0f, TEXTALIGN_MC);
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+					}
+
+					if(!PopupOpen && s_bWaitingPieKey)
+					{
+						for(int KeyId = KEY_FIRST; KeyId < KEY_LAST; KeyId++)
+						{
+							if(!Input()->KeyIsPressed(KeyId))
+								continue;
+							if(KeyId == KEY_ESCAPE)
+								s_bWaitingPieKey = false;
+							else if(KeyId == KEY_BACKSPACE)
+							{
+								g_Config.m_ClQuickPieKey = 0;
+								s_bWaitingPieKey = false;
+							}
+							else if(CQuickPie::IsUsableKey(KeyId))
+							{
+								g_Config.m_ClQuickPieKey = KeyId;
+								s_bWaitingPieKey = false;
+							}
+							break;
+						}
+					}
+				}
+
+				bool ClickSuppressed = false;
+				bool DraggedThisRelease = false;
+
+				// ---- 右边：一级是卡片，点卡片在它下面直接下拉出勾选项；任何按钮都能按住拖进饼里 ----
+				{
+					CUIRect InfoRow, Grid;
+					RightCol.HSplitTop(20.0f, &InfoRow, &RightCol);
+					RightCol.HSplitTop(8.0f, nullptr, &RightCol);
+					Grid = RightCol;
+
+					TextRender()->TextColor(0.72f, 0.78f, 0.88f, 1.0f);
+					Ui()->DoLabel(&InfoRow, "点卡片展开勾选项；拖名字进饼 = 装配；饼内拖 = 换位，拖出饼 = 清空（绿色 = 当前选中）", 11.0f, TEXTALIGN_ML);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+					const float CellGap = 8.0f;
+					const float CellW = (Grid.w - CellGap * (float)(FuncCols - 1)) / (float)FuncCols;
+
+					auto CellAt = [&](float X, float Y) {
+						CUIRect Cell;
+						Cell.x = X;
+						Cell.y = Y;
+						Cell.w = CellW;
+						Cell.h = PieRowH;
+						return Cell;
+					};
+					// 一个可拖拽的按钮：DragIndex = 拖动时写进饼的功能序号（0 = 空槽）；
+					// ClickCode：-2 点一下不做事，-3 点一下选中（左边亮条），>=100 点开第 ClickCode-100 张卡
+					auto DrawDragButton = [&](int BtnIndex, CUIRect Cell, const char *pText, int DragIndex, int ClickCode, bool Placed, bool Current) {
+						const bool Hovered = Ui()->MouseHovered(&Cell);
+						if(s_PieDragSlot < 0 && Ui()->DoButtonLogic(&s_aPieFuncButtons[BtnIndex], 0, &Cell, BUTTONFLAG_LEFT))
+						{
+							if(ClickCode == -3)
+							{
+								s_SelectedFunc = DragIndex;
+								s_aOpenCard[0] = '\0'; // 点一级项 = 换目标，下面的栏收起
+							}
+							else if(ClickCode == -4)
+								s_SelectedFunc = -1;
+							else if(ClickCode != -2)
+								s_PendingCard = ClickCode;
+						}
+						// 绿色只表示"这一项是当前选中的"，全局只有一个（不跟饼内容挂钩）
+						(void)Placed;
+						const ColorRGBA Bg = Current ? ColorRGBA(0.13f, 0.50f, 0.28f, Hovered ? 0.98f : 0.86f) : ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.16f : 0.09f);
+						Cell.Draw(Bg, IGraphics::CORNER_ALL, 5.0f);
+						if(Current)
+						{
+							CUIRect Edge = Cell;
+							Edge.w = 3.0f;
+							Edge.Draw(ColorRGBA(0.30f, 0.95f, 0.55f, 0.95f), IGraphics::CORNER_ALL, 1.5f);
+						}
+						TextRender()->TextColor(Current ? 0.90f : 0.95f, 1.0f, Current ? 0.92f : 1.0f, 1.0f);
+						Ui()->DoLabel(&Cell, pText, 14.0f, TEXTALIGN_MC);
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+						if(s_DragFunc < 0 && s_PieDragSlot < 0 && !PopupOpen && Hovered && Ui()->MouseButtonClicked(0))
+						{
+							s_DragFunc = DragIndex;
+							s_DragMoved = false;
+							s_DragStart = Mouse;
+						}
+					};
+
+					// 空槽 / 自杀 / 各卡片
+					DrawDragButton(0, CellAt(Grid.x, Grid.y), "空槽", 0, -4, false, false);
+					DrawDragButton(1, CellAt(Grid.x + (CellW + CellGap), Grid.y), "自杀", SelfKillIdx, -3,
+						SelfKillIdx > 0 && IsInPie(CQuickPie::IdAt(SelfKillIdx)), s_SelectedFunc == SelfKillIdx);
+					for(int c = 0; c < NumCards && 2 + c < BaseRows * FuncCols; c++)
+					{
+						const int Slot = 2 + c;
+						const bool Open = CardOpen && str_comp(apCardName[c], s_aOpenCard) == 0;
+						const CUIRect CardCell = CellAt(Grid.x + (CellW + CellGap) * (float)(Slot % FuncCols), Grid.y + PieCellH * (float)(Slot / FuncCols));
+						// 和功能项用同一套绿：整屏只有一个绿色焦点（展开的卡片，或点中的那一项）
+						// 卡里只有一个功能时不展开，点一下就等于选中它（没有栏可看）
+						if(aCardCount[c] <= 1)
+							DrawDragButton(2 + c, CardCell, apCardName[c], aCardPrimary[c], -3, false, s_SelectedFunc == aCardPrimary[c]);
+						else
+							DrawDragButton(2 + c, CardCell, apCardName[c], aCardPrimary[c], 100 + c, false, Open && s_SelectedFunc < 0);
+					}
+
+					// 展开的勾选项：紧贴网格下面一条，再点同一张卡片收起
+					if(CardOpen)
+					{
+						CUIRect Panel = Grid;
+						Panel.y = Grid.y + BaseGridH;
+						Panel.h = OpenPanelH;
+						Panel.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.05f), IGraphics::CORNER_ALL, 6.0f);
+
+						CUIRect PanelHead;
+						PanelHead.x = Panel.x + 10.0f;
+						PanelHead.y = Panel.y + 8.0f;
+						PanelHead.w = Panel.w - 20.0f;
+						PanelHead.h = 18.0f;
+						TextRender()->TextColor(Accent.r, Accent.g, Accent.b, 1.0f);
+						Ui()->DoLabel(&PanelHead, s_aOpenCard, 12.0f, TEXTALIGN_ML);
+						TextRender()->TextColor(0.60f, 0.65f, 0.74f, 1.0f);
+						Ui()->DoLabel(&PanelHead, "再点卡片名收起", 10.0f, TEXTALIGN_MR);
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+						const float ItemX = Panel.x + 10.0f;
+						const float ItemY = Panel.y + 8.0f + 18.0f + 6.0f;
+						const float ItemW = (Panel.w - 20.0f - CellGap * (float)(FuncCols - 1)) / (float)FuncCols;
+						int ItemSlot = 0;
+						for(int i = 1; i < NumFuncs && ItemSlot < FuncCols * 4; i++)
+						{
+							const char *pId = CQuickPie::IdAt(i);
+							if(str_comp(CQuickPie::CardOfId(pId), s_aOpenCard) != 0)
+								continue;
+							const char *pLabel = CQuickPie::LabelOfId(pId);
+							CUIRect Cell;
+							Cell.x = ItemX + (ItemW + CellGap) * (float)(ItemSlot % FuncCols);
+							Cell.y = ItemY + PieCellH * (float)(ItemSlot / FuncCols);
+							Cell.w = ItemW;
+							Cell.h = PieRowH;
+							DrawDragButton(16 + ItemSlot, Cell, pLabel[0] != '\0' ? pLabel : "空槽", i, -3, IsInPie(pId), s_SelectedFunc == i);
+							ItemSlot++;
+						}
+					}
+
+					if(s_DragFunc >= 0)
+					{
+						if(distance(Mouse, s_DragStart) > 6.0f)
+							s_DragMoved = true;
+
+						if(!Ui()->MouseButton(0))
+						{
+							// 松手：真的拖进饼里才算数
+							if(s_DragMoved)
+							{
+								DraggedThisRelease = true;
+								if(DragSlot >= 0 && (DragSlot != CQuickPie::SLOT_CENTER || CQuickPie::CenterSlotEnabled()))
+								{
+									if(s_DragFunc > 0)
+									{
+										// 同一个功能只留一格，先清掉别处的
+										RemoveIdFromPie(CQuickPie::IdAt(s_DragFunc));
+										s_SelectedFunc = s_DragFunc;
+									}
+									CQuickPie::SetConfiguredId(DragSlot, s_DragFunc > 0 ? CQuickPie::IdAt(s_DragFunc) : "");
+								}
+								ClickSuppressed = true;
+							}
+							s_DragFunc = -1;
+							s_DragMoved = false;
+						}
+						else if(s_DragMoved)
+						{
+							const char *pLabel = s_DragFunc > 0 ? CQuickPie::LabelOfId(CQuickPie::IdAt(s_DragFunc)) : "空槽";
+							CUIRect Ghost;
+							Ghost.h = 22.0f;
+							Ghost.w = TextRender()->TextWidth(12.0f, pLabel) + 26.0f;
+							Ghost.x = Mouse.x + 14.0f;
+							Ghost.y = Mouse.y - 11.0f;
+							Ghost.Draw(ColorRGBA(0.16f, 0.46f, 0.88f, 0.88f), IGraphics::CORNER_ALL, 6.0f);
+							TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+							Ui()->DoLabel(&Ghost, pLabel, 12.0f, TEXTALIGN_MC);
+						}
+					}
+
+					if(s_PieDragSlot >= 0)
+					{
+						if(!Ui()->MouseButton(0))
+						{
+							if(s_PieDragMoved)
+							{
+								DraggedThisRelease = true;
+								const int SourceSlot = s_PieDragSlot;
+								const int TargetSlot = SlotAtMouse(Mouse, 0.0f);
+								if(TargetSlot == CQuickPie::SLOT_CENTER && !CQuickPie::CenterSlotEnabled())
+								{
+									// 滑到触发时中心格禁用：拖到中间是无效落点，不装配也不清空源槽。
+								}
+								else if(TargetSlot >= 0)
+								{
+									if(TargetSlot != SourceSlot)
+									{
+										// 先把两端都读出来再写：外圈拖中心、中心拖外圈都可以。
+										char aSource[256], aTarget[256];
+										str_copy(aSource, CQuickPie::ConfiguredId(SourceSlot), sizeof(aSource));
+										str_copy(aTarget, CQuickPie::ConfiguredId(TargetSlot), sizeof(aTarget));
+										CQuickPie::SetConfiguredId(SourceSlot, aTarget);
+										CQuickPie::SetConfiguredId(TargetSlot, aSource);
+									}
+								}
+								else
+									CQuickPie::SetConfiguredId(SourceSlot, "");
+							}
+							s_PieDragSlot = -1;
+							s_PieDragMoved = false;
+						}
+						else if(s_PieDragMoved)
+						{
+							const char *pLabel = CQuickPie::LabelOfId(CQuickPie::ConfiguredId(s_PieDragSlot));
+							if(pLabel[0] == '\0')
+								pLabel = "未知功能";
+							CUIRect Ghost;
+							Ghost.h = 22.0f;
+							Ghost.w = TextRender()->TextWidth(12.0f, pLabel) + 26.0f;
+							Ghost.x = Mouse.x + 14.0f;
+							Ghost.y = Mouse.y - 11.0f;
+							Ghost.Draw(ColorRGBA(0.16f, 0.46f, 0.88f, 0.88f), IGraphics::CORNER_ALL, 6.0f);
+							TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+							Ui()->DoLabel(&Ghost, pLabel, 12.0f, TEXTALIGN_MC);
+						}
+					}
+
+					// 卡片的展开/收起放在松手时做：按下就展开会和"按住拖卡片"打架
+					if(s_PendingCard != -2 && !Ui()->MouseButton(0))
+					{
+						const int Pending = s_PendingCard;
+						s_PendingCard = -2;
+						if(!DraggedThisRelease && !ClickSuppressed && Pending >= 100 && Pending - 100 < NumCards)
+						{
+							s_SelectedFunc = -1; // 换卡片 = 换目标，旧的高亮清掉
+							if(str_comp(apCardName[Pending - 100], s_aOpenCard) == 0)
+								s_aOpenCard[0] = '\0';
+							else
+								str_copy(s_aOpenCard, apCardName[Pending - 100], sizeof(s_aOpenCard));
+						}
+					}
+				}
+			});
+		}
 
 		static CButtonContainer s_aKeyButtons[8];
 		static CButtonContainer s_aClearButtons[8];
@@ -1759,21 +2935,34 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 		});
 
-		// ---- 卡片：游戏（自动切锤开关 + 触发距离） ----
+		// ---- 卡片：切锤（自动切锤开关 + 触发距离 + 武器保护名单） ----
 		{
-			// 勾选 1 行 + 滑条 1 行 + 说明 1 行，每行 5+20
-			const float GameCardHeight = (5.0f + 20.0f) * 3.0f;
-			DrawCard("游戏", GameCardHeight, [&](CUIRect Content) {
+			static CButtonContainer s_aGuardWeaponButtons[5];
+			// 勾选 3 行 + 滑条 1 行 + 方按钮 1 行 + 说明 3 行
+			const float GameCardHeight = (5.0f + 20.0f) * 5.0f + 19.0f + (5.0f + 20.0f) + (3.0f + 16.0f);
+			DrawCard("切锤", GameCardHeight, [&](CUIRect Content) {
 				CUIRect Row;
 
 				Content.HSplitTop(5.0f, nullptr, &Content);
 				Content.HSplitTop(20.0f, &Row, &Content);
-				if(DoButton_CheckBox(&g_Config.m_ClAutoSwitchHammer, "自动切锤（拿枪开火时先切锤敲一下再切回原武器）", g_Config.m_ClAutoSwitchHammer, &Row))
+				if(DoButton_CheckBox(&g_Config.m_ClAutoSwitchHammer, "智能切锤（开火时自动瞄准能锤到的敌人，锤一下再切回原武器）", g_Config.m_ClAutoSwitchHammer, &Row))
 				{
 					g_Config.m_ClAutoSwitchHammer ^= 1;
 				}
 
-				// 触发距离：这个范围内有别的玩家才自动切锤（0 = 不限，一直切）
+				Content.HSplitTop(5.0f, nullptr, &Content);
+				Content.HSplitTop(20.0f, &Row, &Content);
+				if(DoButton_CheckBox(&g_Config.m_ClAutoSwitchHammerPrearm, "提前架锤（目标进入锤击范围就先切锤，点击立即挥锤）", g_Config.m_ClAutoSwitchHammerPrearm, &Row))
+				{
+					g_Config.m_ClAutoSwitchHammerPrearm ^= 1;
+				}
+				Content.HSplitTop(3.0f, nullptr, &Content);
+				Content.HSplitTop(16.0f, &Row, &Content);
+				TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
+				Ui()->DoLabel(&Row, "开启后会先拿着锤子等点击；不点击也会保持，目标离开真实锤击范围会自动切回原武器。", 11.0f, TEXTALIGN_ML);
+				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+				// 触发距离：可锤到的目标还需在这个范围内（0 = 不限距离；仍只打真实够得到的）
 				Content.HSplitTop(5.0f, nullptr, &Content);
 				Content.HSplitTop(20.0f, &Row, &Content);
 				{
@@ -1781,9 +2970,9 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 					Row.VSplitMid(&Label, &Bar, std::min(10.0f, Row.w * 0.05f));
 					char aBuf[128];
 					if(g_Config.m_ClAutoSwitchHammerRange <= 0)
-						str_copy(aBuf, "触发距离: 不限（一直切）", sizeof(aBuf));
+						str_copy(aBuf, "目标距离上限: 不限", sizeof(aBuf));
 					else
-						str_format(aBuf, sizeof(aBuf), "触发距离: %.1f 格", g_Config.m_ClAutoSwitchHammerRange / 32.0f);
+						str_format(aBuf, sizeof(aBuf), "目标距离上限: %.1f 格", g_Config.m_ClAutoSwitchHammerRange / 32.0f);
 					Ui()->DoLabel(&Label, aBuf, Label.h * CUi::ms_FontmodHeight * 0.8f, TEXTALIGN_ML);
 
 					float Rel = CUi::ms_LinearScrollbarScale.ToRelative(g_Config.m_ClAutoSwitchHammerRange, 0, 400);
@@ -1794,7 +2983,63 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 				Content.HSplitTop(3.0f, nullptr, &Content);
 				Content.HSplitTop(16.0f, &Row, &Content);
 				TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-				Ui()->DoLabel(&Row, "32 世界单位 = 1 格，拉到最左 = 不限距离。也可以在「我的指令」里用 cl_auto_switch_hammer 1 / 0 开关。", 11.0f, TEXTALIGN_ML);
+				Ui()->DoLabel(&Row, "按真实锤击范围自动瞄准可命中的敌人，优先少转准星；够不到不切、不空挥。32 单位 = 1 格，最左 = 不限距离。", 11.0f, TEXTALIGN_ML);
+				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+				// 保护名单：勾上的武器，手持期间自动切锤完全不介入
+				Content.HSplitTop(5.0f, nullptr, &Content);
+				Content.HSplitTop(20.0f, &Row, &Content);
+				if(DoButton_CheckBox(&g_Config.m_ClAutoHammerGuard, "保护名单（手持勾选的武器时不自动切锤）", g_Config.m_ClAutoHammerGuard, &Row))
+				{
+					g_Config.m_ClAutoHammerGuard ^= 1;
+				}
+
+				// 五把功能枪的方形勾选块，点一下切换对应的位
+				Content.HSplitTop(5.0f, nullptr, &Content);
+				Content.HSplitTop(20.0f, &Row, &Content);
+				{
+					static const char *s_apGuardWeaponNames[5] = {"手枪", "霰弹", "榴弹", "激光", "刀"};
+					CUIRect Label, Chips;
+					Row.VSplitLeft(Row.w * 0.36f, &Label, &Chips);
+					TextRender()->TextColor(0.82f, 0.86f, 0.95f, 1.0f);
+					Ui()->DoLabel(&Label, "受保护的武器", Label.h * CUi::ms_FontmodHeight * 0.8f, TEXTALIGN_ML);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+
+					const float ChipGap = 4.0f;
+					const float ChipWidth = (Chips.w - ChipGap * 4.0f) / 5.0f;
+					for(int i = 0; i < 5; i++)
+					{
+						CUIRect Chip;
+						Chips.VSplitLeft(ChipWidth, &Chip, &Chips);
+						if(i < 4)
+							Chips.VSplitLeft(ChipGap, nullptr, &Chips);
+
+						const int Weapon = i + 1; // 1 手枪 / 2 霰弹 / 3 手雷 / 4 激光 / 5 刀
+						const bool On = (g_Config.m_ClAutoHammerGuardWeapons & (1 << Weapon)) != 0;
+						const bool Hovered = Ui()->MouseHovered(&Chip);
+						if(Ui()->DoButtonLogic(&s_aGuardWeaponButtons[i], i, &Chip, BUTTONFLAG_LEFT))
+							g_Config.m_ClAutoHammerGuardWeapons ^= (1 << Weapon);
+
+						if(On)
+						{
+							Chip.Draw(ColorRGBA(0.36f, 0.55f, 0.95f, 0.95f), IGraphics::CORNER_ALL, 7.0f);
+							DrawClayButtonStrong(Graphics(), Chip, 7.0f);
+						}
+						else
+						{
+							Chip.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.12f : 0.05f), IGraphics::CORNER_ALL, 7.0f);
+							DrawClayButton(Graphics(), Chip, 7.0f);
+						}
+						TextRender()->TextColor(On ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(0.76f, 0.80f, 0.88f, 1.0f));
+						Ui()->DoLabel(&Chip, s_apGuardWeaponNames[i], 12.0f, TEXTALIGN_MC);
+						TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+					}
+				}
+
+				Content.HSplitTop(3.0f, nullptr, &Content);
+				Content.HSplitTop(16.0f, &Row, &Content);
+				TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
+				Ui()->DoLabel(&Row, "默认除锤子外全勾。控制台：lf_guard 切总开关 / lf_guard 4 切激光 / lf_guard_all 1|0 / lf_guard_status。", 11.0f, TEXTALIGN_ML);
 				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			});
 		}

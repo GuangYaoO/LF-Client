@@ -364,6 +364,7 @@ MACRO_CONFIG_INT(ClQuickPieKey, cl_quickpie_key, 0, 0, 512, CFGFLAG_CLIENT | CFG
 MACRO_CONFIG_INT(ClQuickPieRadius, cl_quickpie_radius, 190, 30, 400, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Radius of the quick pie in screen pixels")
 MACRO_CONFIG_INT(ClQuickPieAlpha, cl_quickpie_alpha, 85, 25, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the quick pie in percent (minimum 25)")
 MACRO_CONFIG_INT(ClQuickPieInner, cl_quickpie_inner, 42, 20, 60, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Inner circle radius of the quick pie in percent of the outer radius")
+MACRO_CONFIG_INT(ClQuickPieTrigger, cl_quickpie_trigger, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Quick pie trigger mode (0 = click, 1 = slide onto a slot)")
 MACRO_CONFIG_STR(ClQuickPieItems, cl_quickpie_items, 256, "lf.hammer;lf.trail;;;;", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Quick pie outer ring slots, semicolon separated (6 slots)")
 MACRO_CONFIG_STR(ClQuickPieCenter, cl_quickpie_center, 64, "lf.hammer", CFGFLAG_CLIENT | CFGFLAG_SAVE, "Quick pie center slot")
 
@@ -372,17 +373,6 @@ MACRO_CONFIG_INT(ClWatchersShow, cl_watchers_show, 1, 0, 1, CFGFLAG_CLIENT | CFG
 MACRO_CONFIG_INT(ClWatchersMax, cl_watchers_max, 5, 1, 10, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Maximum number of spectator names to show (extra spectators are summarized as +N)")
 MACRO_CONFIG_INT(ClWatchersAlpha, cl_watchers_alpha, 65, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the spectator name list in percent")
 
-// 智能钩：把鼠标方向吸附到扇形范围内最合适的玩家，不改玩家位置/速度/其他输入
-MACRO_CONFIG_INT(ClAutoHook, cl_auto_hook, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE | CFGFLAG_INSENSITIVE, "Snap the hook direction to the best player in a cone around the aim (0 = off)")
-MACRO_CONFIG_INT(ClAutoHookKey, cl_auto_hook_key, 0, 0, 512, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Hotkey to toggle smart hook on/off (0 = unbound)")
-MACRO_CONFIG_INT(ClAutoHookAim, cl_auto_hook_aim, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook target choice: 0 = closest to aim, 1 = closest to player")
-MACRO_CONFIG_INT(ClAutoHookRange, cl_auto_hook_range, 400, 0, 2000, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook range in world units (32 = 1 tile, 0 = use local player's hook length)")
-MACRO_CONFIG_INT(ClAutoHookAngle, cl_auto_hook_angle, 25, 2, 120, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Full angle of the smart hook targeting cone in degrees (2-120)")
-MACRO_CONFIG_INT(ClAutoHookShow, cl_auto_hook_show, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Show the smart hook cone and selected target while alive")
-MACRO_CONFIG_INT(ClAutoHookAlpha, cl_auto_hook_alpha, 30, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Opacity of the smart hook overlay in percent")
-MACRO_CONFIG_INT(ClAutoHookLock, cl_auto_hook_lock, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Smart hook targeting mode: 0 = follow the mouse, 1 = lock the target until hook is released")
-MACRO_CONFIG_INT(ClAutoHookUpperHalf, cl_auto_hook_upper_half, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Allow smart hook to target players in the upper half around the local player (0 = lower half only)")
-MACRO_CONFIG_INT(ClAutoHookKog, cl_auto_hook_kog, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "KOG mode: smart hook only targets frozen players who fell into water")
 
 // 设置页主题色：0 深海蓝（默认） 1 靛紫 2 墨绿 3 暖褐 4 石墨 5 胭脂
 MACRO_CONFIG_INT(ClClayPalette, cl_clay_palette, 0, 0, 5, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Clay UI color palette (0 deep sea blue, 1 indigo, 2 emerald, 3 amber, 4 graphite, 5 rouge)")
