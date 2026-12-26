@@ -461,6 +461,10 @@ void CGameClient::OnInit()
 
 void CGameClient::OnUpdate()
 {
+	// 关闭同步总开关时清空目标，避免下次打开仍显示旧目标；同步子项保持不变。
+	if(!g_Config.m_ClPlayerSyncMaster && g_Config.m_ClPlayerSyncName[0] != '\0')
+		g_Config.m_ClPlayerSyncName[0] = '\0';
+
 	// 常驻表情：定期重发，让头顶一直有那个表情。
 	//
 	// 这里【不冻结】本地计时器，而是和其他人走同一条路：

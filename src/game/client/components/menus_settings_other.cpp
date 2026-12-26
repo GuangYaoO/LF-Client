@@ -1140,7 +1140,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 		// ---- 总开关：一键停用所有同步功能 ----
 		Content.HSplitTop(5.0f, nullptr, &Content);
 		Content.HSplitTop(20.0f, &Row, &Content);
-		if(DoButton_CheckBox(&g_Config.m_ClPlayerSyncMaster, "总开关（关闭后所有同步功能失效）", g_Config.m_ClPlayerSyncMaster, &Row))
+		if(DoButton_CheckBox(&g_Config.m_ClPlayerSyncMaster, "总开关（关闭后停用全部同步并清空目标）", g_Config.m_ClPlayerSyncMaster, &Row))
 		{
 			g_Config.m_ClPlayerSyncMaster ^= 1;
 		}
@@ -1150,7 +1150,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			Content.HSplitTop(3.0f, nullptr, &Content);
 			Content.HSplitTop(16.0f, &Row, &Content);
 			TextRender()->TextColor(0.7f, 0.7f, 0.7f, 1.0f);
-			Ui()->DoLabel(&Row, "已停用：皮肤/颜色/表情、动作镜像、动作提示、影子回放全部不生效", 11.0f, TEXTALIGN_ML);
+			Ui()->DoLabel(&Row, "已停用：目标已清空，同步子项保留；重新打开后请重新选择目标", 11.0f, TEXTALIGN_ML);
 			TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
 			return;
 		}
@@ -1987,6 +1987,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
+			{"20.6.8", {"同步总开关关闭时立即清空已选目标（同步子项保留），重新开启需重新选择目标"}},
 			{"20.6.7", {"修复右下角「有新版本」标记在部分字体下遮挡版本号：标记改为按版本文字实际宽度自动向左让位", "公共版继续支持检查、下载与安装更新；自用版独立版本线和私有功能不再接收公共版更新提示", "快捷饼、键盘与鼠标新样式等 20.6.6 功能全部保留"}},
 			{"20.6.6", {"快捷饼：圆润新外观、点击即生效、可拖动换位与清空；新增「点击执行 / 滑到即用」两种触发方式", "键盘与鼠标示意图：标准104键布局，键帽柔和立体、悬停高亮", "设置页新增六套界面主题色，也可在右下角色盘切换；其他页外观随之统一", "新增观战者名单与开关；快捷饼默认半径加大，观战名单可一眼看清"}},
 			{"20.6.5", {"设置页换粘土质感：卡片、通栏、弹窗、分类标签、按钮统一四边柔光与顶亮底暗", "记分板同套粘土：主面板、旁观者、键位帽与顶部柔光带，选中行与悬停行改为实体高亮", "按 Tab 开关记分板加滑入滑出过渡", "修记分板面板沿对角线撕出暗缝：四边形顶点纹理坐标改为顺时针顺序"}},
