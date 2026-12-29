@@ -1671,7 +1671,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 	// ---- 卡片：运动拖尾（单独一张，不和娱乐功能混在一起） ----
 	{
-		const float TrailCardHeight = (5.0f + 20.0f) * 5.0f + 25.0f;
+		const float TrailCardHeight = (5.0f + 20.0f) * 6.0f + 25.0f;
 		DrawCard("拖尾", TrailCardHeight, [&](CUIRect Content) {
 			CUIRect Row;
 
@@ -1680,6 +1680,57 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			if(DoButton_CheckBox(&g_Config.m_ClShowTrail, "启用（自己身后的锥形拖尾）", g_Config.m_ClShowTrail, &Row))
 			{
 				g_Config.m_ClShowTrail ^= 1;
+			}
+
+			Content.HSplitTop(5.0f, nullptr, &Content);
+			Content.HSplitTop(20.0f, &Row, &Content);
+			{
+				if(g_Config.m_ClShowTrailStyle != 0 && g_Config.m_ClShowTrailStyle != 1 && g_Config.m_ClShowTrailStyle != 4)
+					g_Config.m_ClShowTrailStyle = 1; // 旧版2/3迁移为「流光」；4是新增的「流星」。
+				static CButtonContainer s_aTrailStyleButtons[3];
+				static const char *s_apTrailStyleNames[3] = {"经典", "流光", "流星"};
+				static const int s_aTrailStyleValues[3] = {0, 1, 4};
+				ColorRGBA TrailDotColor = color_cast<ColorRGBA>(ColorHSLA((unsigned)g_Config.m_ClShowTrailColor, false));
+				if(std::max({TrailDotColor.r, TrailDotColor.g, TrailDotColor.b}) < 0.15f)
+					TrailDotColor = ColorRGBA(0.65f, 0.72f, 0.82f, 1.0f);
+				CUIRect LabelRect, ButtonsRect, Chip;
+				Row.VSplitLeft(46.0f, &LabelRect, &ButtonsRect);
+				TextRender()->TextColor(0.82f, 0.86f, 0.95f, 1.0f);
+				Ui()->DoLabel(&LabelRect, "光效", 12.0f, TEXTALIGN_ML);
+				TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+				const float ChipGap = 5.0f;
+				const float ChipW = (ButtonsRect.w - ChipGap * 2.0f) / 3.0f;
+				for(int i = 0; i < 3; i++)
+				{
+					ButtonsRect.VSplitLeft(ChipW, &Chip, &ButtonsRect);
+					if(i < 2)
+						ButtonsRect.VSplitLeft(ChipGap, nullptr, &ButtonsRect);
+					const bool On = g_Config.m_ClShowTrailStyle == s_aTrailStyleValues[i];
+					const bool Hovered = Ui()->MouseHovered(&Chip);
+					if(Ui()->DoButtonLogic(&s_aTrailStyleButtons[i], i, &Chip, BUTTONFLAG_LEFT))
+					{
+						g_Config.m_ClShowTrailStyle = s_aTrailStyleValues[i];
+					}
+					if(On)
+					{
+						Chip.Draw(ColorRGBA(Accent.r, Accent.g, Accent.b, 0.96f), IGraphics::CORNER_ALL, 7.0f);
+						DrawClayButtonStrong(Graphics(), Chip, 7.0f);
+					}
+					else
+					{
+						Chip.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, Hovered ? 0.12f : 0.05f), IGraphics::CORNER_ALL, 7.0f);
+						DrawClayButton(Graphics(), Chip, 7.0f);
+					}
+					const float Dot = 6.0f;
+					const CUIRect DotRect(Chip.x + 12.0f, Chip.y + (Chip.h - Dot) * 0.5f, Dot, Dot);
+					if(On)
+						DotRect.Draw(ColorRGBA(1.0f, 1.0f, 1.0f, 0.92f), IGraphics::CORNER_ALL, 3.0f);
+					else
+						DotRect.Draw(TrailDotColor, IGraphics::CORNER_ALL, 3.0f);
+					TextRender()->TextColor(On ? ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f) : ColorRGBA(0.78f, 0.82f, 0.90f, 1.0f));
+					Ui()->DoLabel(&Chip, s_apTrailStyleNames[i], 10.5f, TEXTALIGN_MC);
+					TextRender()->TextColor(1.0f, 1.0f, 1.0f, 1.0f);
+				}
 			}
 
 			Content.HSplitTop(5.0f, nullptr, &Content);
@@ -1699,7 +1750,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 
 			Content.HSplitTop(5.0f, nullptr, &Content);
 			Content.HSplitTop(20.0f, &Row, &Content);
-			if(DoButton_CheckBox(&g_Config.m_ClShowTrailRainbow, "彩色（彩虹渐变，会覆盖上面的颜色）", g_Config.m_ClShowTrailRainbow, &Row))
+			if(DoButton_CheckBox(&g_Config.m_ClShowTrailRainbow, "彩虹流动（可叠加任意光效）", g_Config.m_ClShowTrailRainbow, &Row))
 			{
 				g_Config.m_ClShowTrailRainbow ^= 1;
 			}
@@ -1987,6 +2038,7 @@ void CMenus::RenderSettingsOther(CUIRect MainView)
 			const char *apLines[4];
 		};
 		const SChangelog aLog[] = {
+			{"20.6.9", {"拖尾设置新增「光效」：可选「经典 / 流光 / 流星」三种样式", "「流光」为可调色的发光光带与星屑，颜色严格跟随调色块；「彩虹流动」可叠加到三种光效", "「流星」只随位移生成，停下后整条丝带、星星与星屑原地一起柔和淡出；丝带从角色后方最宽最清晰，沿轨迹渐细渐淡并柔化边缘，转向与折返圆滑", "「流星」星星为大小错落的圆润软边贴片，少量星屑轻散；原有经典、长度、宽度、颜色与消失速度设置继续保留"}},
 			{"20.6.8", {"同步总开关关闭时立即清空已选目标（同步子项保留），重新开启需重新选择目标"}},
 			{"20.6.7", {"修复右下角「有新版本」标记在部分字体下遮挡版本号：标记改为按版本文字实际宽度自动向左让位", "公共版继续支持检查、下载与安装更新；自用版独立版本线和私有功能不再接收公共版更新提示", "快捷饼、键盘与鼠标新样式等 20.6.6 功能全部保留"}},
 			{"20.6.6", {"快捷饼：圆润新外观、点击即生效、可拖动换位与清空；新增「点击执行 / 滑到即用」两种触发方式", "键盘与鼠标示意图：标准104键布局，键帽柔和立体、悬停高亮", "设置页新增六套界面主题色，也可在右下角色盘切换；其他页外观随之统一", "新增观战者名单与开关；快捷饼默认半径加大，观战名单可一眼看清"}},

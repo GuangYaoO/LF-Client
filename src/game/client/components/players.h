@@ -56,6 +56,33 @@ class CPlayers : public CComponent
 	float m_TrailWidthScale = 1.0f;   // 停止淡出用的平滑缩放（避免重新移动时突然变粗）
 	int m_TrailCount = 0;
 	void RenderLocalTrail();
+	void RenderStyledTrail(const vec2 *pPos, const vec2 *pNormal, const float *pAge, int Count, float Width, float Strength);
+
+	// 「流星」拖尾的独立状态：轨迹点按世界坐标锚定，停下时冻结形状、只淡出透明度。
+	static constexpr int METEOR_MAX_POINTS = 164;
+	static constexpr float METEOR_STEP = 3.0f;
+	struct SMeteorStar
+	{
+		int m_OwnerId;
+		float m_Lateral; // 相对丝带局部半宽的横向位置 [-1,1]
+		float m_Size;    // 半径相对 show_trail_width 的比例
+		float m_Tilt;    // 固定倾角（不做闪烁/摇摆）
+		float m_Alpha;   // 星星自身的中心不透明度
+	};
+	vec2 m_aMeteorPos[METEOR_MAX_POINTS] = {};
+	int m_aMeteorId[METEOR_MAX_POINTS] = {};
+	SMeteorStar m_aMeteorStars[64] = {};
+	int m_MeteorStarCount = 0;
+	int m_MeteorCount = 0;
+	int m_MeteorHeadId = 0;
+	int m_MeteorNextId = 0;
+	int m_MeteorBigCountdown = 0;
+	float m_MeteorSinceSample = 0.0f;
+	float m_MeteorFade = 1.0f;
+	bool m_MeteorFading = false;
+	vec2 m_MeteorLastPos = vec2(0.0f, 0.0f);
+	void ResetMeteorTrail();
+	void RenderMeteorTrail(vec2 Cur);
 
 public:
 
