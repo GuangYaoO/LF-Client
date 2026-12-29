@@ -959,8 +959,29 @@ void CPlayers::RenderLocalTrail()
 	if(!g_Config.m_ClShowTrail || LocalClientId < 0)
 	{
 		m_TrailCount = 0;
+		ResetMeteorTrail();
 		return;
 	}
+
+	// 位置必须用 m_aClients[].m_RenderPos（tee 实际绘制的位置）。
+	// 不能用 m_LocalCharacterPos：它在 Predict() 为假时不会更新。
+	const vec2 Cur = GameClient()->m_aClients[LocalClientId].m_RenderPos;
+	// (0,0) 是"还没进地图"的哨兵值
+	if(Cur.x == 0.0f && Cur.y == 0.0f)
+	{
+		m_TrailCount = 0;
+		ResetMeteorTrail();
+		return;
+	}
+
+	// 「流星」用自己的一套采样/衰减状态，不联动经典和流光的短寿命轨迹。
+	if(g_Config.m_ClShowTrailStyle == 4)
+	{
+		m_TrailCount = 0;
+		RenderMeteorTrail(Cur);
+		return;
+	}
+	ResetMeteorTrail();
 
 	// 寿命由 show_trail_length 控制：0 → 0.2 秒，100 → 1.6 秒
 	const float Lifetime = 0.2f + (float)g_Config.m_ClShowTrailLength * 0.028f;   // 0.2~3.0 秒
@@ -972,18 +993,6 @@ void CPlayers::RenderLocalTrail()
 		m_aTrailAge[i] += FrameTime;
 	while(m_TrailCount > 0 && m_aTrailAge[m_TrailCount - 1] > Lifetime)
 		m_TrailCount--;
-
-	// 位置必须用 m_aClients[].m_RenderPos（tee 实际绘制的位置）。
-	// 不能用 m_LocalCharacterPos：它在 Predict() 为假时不会更新，而 0.7 客户端里
-	// m_Snap.m_SpecInfo.m_Active 恒为 true 会让 Predict() 恒为假 → 位置永远不动，
-	// 拖尾就永远只有 1 个点（用户看到的"拖尾 1"）。
-	const vec2 Cur = GameClient()->m_aClients[LocalClientId].m_RenderPos;
-	// (0,0) 是"还没进地图"的哨兵值（OnConnected/OnReset 里设的）
-	if(Cur.x == 0.0f && Cur.y == 0.0f)
-	{
-		m_TrailCount = 0;
-		return;
-	}
 
 	if(m_TrailCount == 0)
 	{
@@ -1132,6 +1141,22 @@ void CPlayers::RenderLocalTrail()
 	m_TrailWidthScale += (TargetScale - m_TrailWidthScale) * ScaleLerp;
 	const float TrailWidth = (float)g_Config.m_ClShowTrailWidth * m_TrailWidthScale;
 
+	// 0=经典，1=流光。流星（4）在上面已走独立实现；2/3 等旧值迁移为流光。
+	switch(g_Config.m_ClShowTrailStyle)
+	{
+	case 0:
+		break;
+	case 1:
+	{
+		RenderStyledTrail(aSmoothPos, m_aTrailNormal, m_aTrailAge, m_TrailCount, TrailWidth, std::clamp(m_TrailWidthScale, 0.0f, 1.0f));
+		return;
+	}
+	default:
+		g_Config.m_ClShowTrailStyle = 1;
+		RenderStyledTrail(aSmoothPos, m_aTrailNormal, m_aTrailAge, m_TrailCount, TrailWidth, std::clamp(m_TrailWidthScale, 0.0f, 1.0f));
+		return;
+	}
+
 	Graphics()->TextureClear();
 	Graphics()->QuadsBegin();
 
@@ -1156,6 +1181,733 @@ void CPlayers::RenderLocalTrail()
 		Graphics()->QuadsDrawFreeform(&Item, 1);
 	}
 	Graphics()->QuadsEnd();
+	Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+void CPlayers::RenderStyledTrail(const vec2 *pPos, const vec2 *pNormal, const float *pAge, int Count, float Width, float Strength)
+{
+	// 流光沿用原金色样式的粗细、星屑密度和三层发光轮廓；颜色由设置里的调色块实时决定。
+	const ColorHSLA Picked(g_Config.m_ClShowTrailColor, false);
+	const float Hue = Picked.h - std::floor(Picked.h);
+	const float Sat = std::clamp(Picked.s, 0.0f, 1.0f);
+	const float Light = std::clamp(Picked.l, 0.0f, 1.0f);
+	auto TintHSL = [](float H, float S, float L) {
+		H -= std::floor(H);
+		return color_cast<ColorRGBA>(ColorHSLA(H, std::clamp(S, 0.0f, 1.0f), std::clamp(L, 0.0f, 1.0f), 1.0f));
+	};
+	ColorRGBA aTint[3];
+	aTint[0] = TintHSL(Hue - 0.025f, Sat * 0.95f + 0.08f, Light * 0.80f); // 外晕：同色系更深、更浓
+	aTint[1] = TintHSL(Hue, Sat, Light);                                    // 主光带：就是调色块选的色相
+	// 亮芯也从所选颜色的亮度出发：纯黑就保持全黑（不发光），不会凭空变成别的颜色。
+	const float CoreMix = std::clamp(Light / 0.15f, 0.0f, 1.0f);
+	aTint[2] = TintHSL(Hue + 0.02f, Sat * 0.48f, Light + (1.0f - Light) * 0.68f * CoreMix);
+	const bool Rainbow = g_Config.m_ClShowTrailRainbow != 0;
+	const float RainbowPhase = Rainbow ? (float)Client()->GlobalTime() * 0.12f : 0.0f;
+	auto LayerTint = [&](float T, int Layer) {
+		if(!Rainbow)
+			return aTint[Layer];
+		// 彩虹对所有光效生效：沿拖尾流动变色，同时保持流光的三层明暗。
+		float H = T * 0.9f + RainbowPhase + (Layer == 0 ? -0.025f : (Layer == 2 ? 0.02f : 0.0f));
+		H -= std::floor(H);
+		const float S = Layer == 2 ? 0.50f : 0.85f;
+		const float L = Layer == 0 ? 0.50f : (Layer == 1 ? 0.62f : 0.88f);
+		return color_cast<ColorRGBA>(ColorHSLA(H, S, L, 1.0f));
+	};
+
+	const float aWidth[3] = {1.64f, 0.74f, 0.21f};
+	const float aPower[3] = {1.05f, 1.28f, 1.55f};
+	const float aTail[3] = {0.10f, 0.28f, 0.46f};
+	const float aAlpha[3] = {0.20f, 0.36f, 0.58f};
+	auto TailFade = [](float T, float Start) {
+		const float F = std::clamp((1.0f - T) / (1.0f - Start), 0.0f, 1.0f);
+		return F * F * (3.0f - 2.0f * F);
+	};
+	auto Hash01 = [](float V) {
+		const float S = std::sin(V * 12.9898f) * 43758.5453f;
+		return S - std::floor(S);
+	};
+	auto drawRibbon = [&](int Layer) {
+		for(int i = 0; i + 1 < Count; i++)
+		{
+			const float Denom = (float)std::max(Count - 1, 1);
+			const float T0 = (float)i / Denom;
+			const float T1 = (float)(i + 1) / Denom;
+			const float W0 = Width * aWidth[Layer] * std::pow(std::max(1.0f - T0, 0.0f), aPower[Layer]) * 0.5f;
+			const float W1 = Width * aWidth[Layer] * std::pow(std::max(1.0f - T1, 0.0f), aPower[Layer]) * 0.5f;
+			const vec2 L0 = pPos[i] + pNormal[i] * W0;
+			const vec2 R0 = pPos[i] - pNormal[i] * W0;
+			const vec2 L1 = pPos[i + 1] + pNormal[i + 1] * W1;
+			const vec2 R1 = pPos[i + 1] - pNormal[i + 1] * W1;
+			ColorRGBA C0 = LayerTint(T0, Layer);
+			ColorRGBA C1 = LayerTint(T1, Layer);
+			C0.a = aAlpha[Layer] * Strength * TailFade(T0, aTail[Layer]);
+			C1.a = aAlpha[Layer] * Strength * TailFade(T1, aTail[Layer]);
+			Graphics()->SetColor4(C0, C0, C1, C1);
+			IGraphics::CFreeformItem Item(L0.x, L0.y, R0.x, R0.y, L1.x, L1.y, R1.x, R1.y);
+			Graphics()->QuadsDrawFreeform(&Item, 1);
+		}
+	};
+
+	Graphics()->TextureClear();
+	Graphics()->BlendAdditive();
+	Graphics()->QuadsBegin();
+	drawRibbon(0);
+	drawRibbon(1);
+	drawRibbon(2);
+
+	const vec2 Head = pPos[0];
+	auto drawBloom = [&](float RadiusMul, int Layer, float Alpha, int Segments) {
+		const ColorRGBA C = LayerTint(0.0f, Layer);
+		Graphics()->SetColor(C.r, C.g, C.b, Alpha * Strength);
+		Graphics()->DrawCircle(Head.x, Head.y, Width * RadiusMul, Segments);
+	};
+	drawBloom(0.92f, 0, 0.07f, 20);
+	drawBloom(0.48f, 1, 0.11f, 16);
+	drawBloom(0.16f, 2, 0.30f, 12);
+
+	// 星屑：每颗由三层同心柔光组成；位置/大小/闪烁由世界坐标和寿命决定，不需要额外贴图。
+	const float WidthScale = std::clamp(Width / 24.0f, 0.35f, 2.4f);
+	auto drawSpark = [&](vec2 Pos, float Radius, ColorRGBA Color, float Alpha) {
+		const float Brightness = std::max({Color.r, Color.g, Color.b});
+		if(Alpha <= 0.004f || Radius < 0.15f || Brightness <= 0.004f)
+			return;
+		Graphics()->SetColor(Color.r, Color.g, Color.b, Alpha * 0.16f);
+		Graphics()->DrawCircle(Pos.x, Pos.y, Radius * 2.5f, 8);
+		Graphics()->SetColor(Color.r, Color.g, Color.b, Alpha * 0.42f);
+		Graphics()->DrawCircle(Pos.x, Pos.y, Radius * 1.55f, 8);
+		// 星屑亮芯也随所选颜色亮度变化：纯黑不出现白点，鲜艳颜色保留原来接近白色的亮芯。
+		const float WhiteMix = 0.92f * std::clamp(Brightness / 0.35f, 0.0f, 1.0f);
+		Graphics()->SetColor(Color.r + (1.0f - Color.r) * WhiteMix, Color.g + (1.0f - Color.g) * WhiteMix, Color.b + (1.0f - Color.b) * WhiteMix, Alpha * WhiteMix);
+		Graphics()->DrawCircle(Pos.x, Pos.y, Radius * 0.72f, 8);
+	};
+	const int Last = Count - 1;
+	for(int i = 2; i < Count; i++)
+	{
+		const vec2 P = pPos[i];
+		const float Key = P.x * 0.173f + P.y * 0.317f;
+		const float R1 = Hash01(Key + 3.71f);
+		if(R1 > 0.58f)
+			continue;
+		const float R2 = Hash01(Key + 19.37f);
+		const float R3 = Hash01(Key + 47.11f);
+		const float T = (float)i / (float)std::max(Last, 1);
+		const float Half = Width * std::max(1.0f - T, 0.0f) * 0.5f;
+		const float Drift = 1.0f + pAge[i] * (0.85f + R3 * 0.9f);
+		vec2 SparkPos = P + pNormal[i] * ((R2 * 2.0f - 1.0f) * Half * 1.9f * Drift);
+		SparkPos += vec2(-pNormal[i].y, pNormal[i].x) * ((R3 - 0.5f) * 5.0f * Drift);
+		const float Twinkle = 0.70f + 0.30f * std::sin(pAge[i] * 15.0f + R3 * 31.0f);
+		const float Alpha = Strength * Twinkle * TailFade(T, 0.18f);
+		const float Radius = (0.52f + 1.35f * R2 * R2) * std::max(1.0f - T * 0.42f, 0.0f) * WidthScale;
+		const ColorRGBA Spark = LayerTint(T, R3 > 0.62f ? 2 : 1);
+		drawSpark(SparkPos, Radius, Spark, Alpha);
+	}
+
+	Graphics()->QuadsEnd();
+	Graphics()->BlendNormal();
+	Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
+}
+void CPlayers::ResetMeteorTrail()
+{
+	m_MeteorCount = 0;
+	m_MeteorStarCount = 0;
+	m_MeteorHeadId = 0;
+	m_MeteorNextId = 0;
+	m_MeteorBigCountdown = 0;
+	m_MeteorSinceSample = 0.0f;
+	m_MeteorFade = 1.0f;
+	m_MeteorFading = false;
+	m_MeteorLastPos = vec2(0.0f, 0.0f);
+}
+
+void CPlayers::RenderMeteorTrail(vec2 Cur)
+{
+	// 「流星」拖尾：一条真正带羽化截面的软丝带 + 嵌在带内的圆角布贴星。
+	// 轨迹按世界坐标采样并锚定；停下时不再采样/裁切/重排，只把整条（丝带+星星+星屑）
+	// 的透明度按统一的全局 Fade 平滑降下去，所以形状、宽度和位置都不会缩回或滑动。
+	constexpr float PI = 3.14159265358979323846f;
+	constexpr float STOP_DELAY = 0.08f;
+	constexpr float RESUME_DIST = 2.6f;
+	constexpr float END_SOFT_LEN = 5.0f; // 拖尾还不够长时，末端最后几单位的柔和收尾
+	constexpr float RIBBON_ALPHA = 0.80f;
+	constexpr int COLS = 13;
+	const float Width = (float)g_Config.m_ClShowTrailWidth;
+
+	auto Hash01 = [](unsigned int X) {
+		X ^= X >> 16;
+		X *= 0x7feb352dU;
+		X ^= X >> 15;
+		X *= 0x846ca68bU;
+		X ^= X >> 16;
+		return (float)(X & 0x00ffffffU) / 16777216.0f;
+	};
+	auto Rand = [&Hash01](int Id, int Salt) {
+		return Hash01((unsigned int)Id * 747796405u + (unsigned int)Salt * 2891336453u + 0x9e3779b9u);
+	};
+	auto SpawnStar = [&](int Id, bool Big) {
+		if(m_MeteorStarCount >= (int)(sizeof(m_aMeteorStars) / sizeof(m_aMeteorStars[0])))
+			return;
+		const int Off = Big ? 0 : 30;
+		const float R1 = Rand(Id, 11 + Off);
+		const float R2 = Rand(Id, 12 + Off);
+		const float R3 = Rand(Id, 13 + Off);
+		const float R4 = Rand(Id, 14 + Off);
+		const float Radius = Big ? 0.28f + 0.17f * R1 : 0.09f + 0.11f * R1;
+		// 半径相对头部半宽（0.62*Width）的比例；大星留在内部，小星可更靠边。
+		const float LatMax = std::max(0.0f, (0.84f * 0.62f - Radius) / 0.62f);
+		SMeteorStar &Star = m_aMeteorStars[m_MeteorStarCount++];
+		Star.m_OwnerId = Id;
+		Star.m_Lateral = (R2 * 2.0f - 1.0f) * LatMax;
+		Star.m_Size = Radius;
+		Star.m_Tilt = (R3 * 2.0f - 1.0f) * (Big ? 0.50f : 0.70f);
+		Star.m_Alpha = Big ? 0.92f + 0.06f * R4 : 0.86f + 0.07f * R4;
+	};
+	auto AddStarForId = [&](int Id) {
+		bool BigNow = false;
+		if(m_MeteorBigCountdown <= 0)
+		{
+			SpawnStar(Id, true);
+			BigNow = true;
+			// 每 12~27 个采样点（约 36~81 单位）一颗大星，间距随机错落，不排成等距串珠。
+			m_MeteorBigCountdown = 11 + (int)(Rand(Id, 31) * 16.0f);
+		}
+		else
+		{
+			m_MeteorBigCountdown--;
+		}
+		if(!BigNow && Rand(Id, 41) < 0.10f)
+			SpawnStar(Id, false);
+	};
+
+	const float FrameTime = std::clamp(Client()->RenderFrameTime(), 0.0f, 0.05f);
+	if(m_MeteorCount == 0 || distance(Cur, m_MeteorLastPos) > TRAIL_BREAK_DIST)
+	{
+		// 第一次出现、复活、传送、切图：清空并从当前位置重新起步。
+		ResetMeteorTrail();
+		m_aMeteorPos[0] = Cur;
+		m_aMeteorId[0] = 0;
+		m_MeteorCount = 1;
+		m_MeteorHeadId = 0;
+		m_MeteorNextId = 1;
+		m_MeteorLastPos = Cur;
+		AddStarForId(0);
+		return;
+	}
+
+	// 停下后重新移动：先解除冻结，让头部重新贴回角色；新轨迹点仍按 METEOR_STEP 插入。
+	if(m_MeteorFading && distance(Cur, m_MeteorLastPos) > RESUME_DIST)
+	{
+		m_MeteorFading = false;
+		m_MeteorLastPos = Cur;
+		m_MeteorSinceSample = 0.0f;
+	}
+
+	if(distance(Cur, m_aMeteorPos[0]) > METEOR_STEP)
+	{
+		if(m_MeteorCount >= METEOR_MAX_POINTS)
+			m_MeteorCount--;
+		if(m_MeteorCount > 0)
+		{
+			mem_move(&m_aMeteorPos[1], &m_aMeteorPos[0], sizeof(vec2) * m_MeteorCount);
+			mem_move(&m_aMeteorId[1], &m_aMeteorId[0], sizeof(int) * m_MeteorCount);
+		}
+		const int NewId = m_MeteorNextId++;
+		m_aMeteorPos[0] = Cur;
+		m_aMeteorId[0] = NewId;
+		m_MeteorCount++;
+		m_MeteorHeadId = NewId;
+		m_MeteorSinceSample = 0.0f;
+		m_MeteorFading = false;
+		m_MeteorLastPos = Cur;
+		AddStarForId(NewId);
+	}
+	else if(!m_MeteorFading)
+	{
+		m_MeteorLastPos = Cur;
+		m_MeteorSinceSample += FrameTime;
+		if(m_MeteorSinceSample > STOP_DELAY)
+			m_MeteorFading = true;
+	}
+	else
+	{
+		// 冻结期间只做这一件事：整条星迹按 fade 配置线性淡出。
+		const float VanishTime = 0.15f + (float)g_Config.m_ClShowTrailFade * 0.0085f;
+		m_MeteorFade -= FrameTime / VanishTime;
+		if(m_MeteorFade <= 0.0f)
+		{
+			ResetMeteorTrail();
+			return;
+		}
+	}
+	if(!m_MeteorFading && m_MeteorFade < 1.0f)
+		m_MeteorFade = std::min(1.0f, m_MeteorFade + FrameTime / 0.16f);
+
+	// 平移不变：离头部的弧长 s=(HeadGap + (HeadId-Id)*STEP)，用满长度归一成 U。
+	// HeadGap 随角色移动连续增大，插入新采样点时 HeadId+1 且 HeadGap 归零，两边正好衔接。
+	const int TrailLength = std::clamp(g_Config.m_ClShowTrailLength, 0, 100);
+	const float FullLen = std::clamp((0.2f + (float)TrailLength * 0.028f) * 600.0f, 120.0f, 480.0f);
+	const vec2 HeadPos = m_MeteorFading ? m_MeteorLastPos : Cur;
+	const float HeadGap = distance(HeadPos, m_aMeteorPos[0]);
+
+	// 丢掉已经超出全长（U>1，早已完全透明）的旧采样点；至少保留最新的 1 个。
+	while(m_MeteorCount > 1)
+	{
+		const float UOld = (HeadGap + (float)(m_MeteorHeadId - m_aMeteorId[m_MeteorCount - 1]) * METEOR_STEP) / FullLen;
+		if(UOld > 1.0f)
+			m_MeteorCount--;
+		else
+			break;
+	}
+
+	// 星星挂在它出生时的采样点 Id 上；这个点的世界位置不会因尾巴变短而变化，只随 U 正常向后流动。
+	const int OldestId = m_aMeteorId[m_MeteorCount - 1];
+	{
+		int Keep = 0;
+		for(int i = 0; i < m_MeteorStarCount; i++)
+		{
+			if(m_aMeteorStars[i].m_OwnerId >= OldestId)
+				m_aMeteorStars[Keep++] = m_aMeteorStars[i];
+		}
+		m_MeteorStarCount = Keep;
+	}
+
+	const bool Rainbow = g_Config.m_ClShowTrailRainbow != 0;
+	const float Now = (float)Client()->GlobalTime();
+	const float Phase = Rainbow ? Now * 0.065f : 0.0f;
+	const ColorHSLA Picked(g_Config.m_ClShowTrailColor, false);
+	const float PickedHue = Picked.h - std::floor(Picked.h);
+	const float PickedSat = std::clamp(Picked.s, 0.0f, 1.0f);
+	const float PickedLight = std::clamp(Picked.l, 0.0f, 1.0f);
+	const ColorRGBA PickedRGB = color_cast<ColorRGBA>(ColorHSLA(PickedHue, PickedSat, PickedLight, 1.0f));
+	if(!Rainbow && std::max({PickedRGB.r, PickedRGB.g, PickedRGB.b}) <= 0.004f)
+		return;
+
+	const float Soft = std::clamp((PickedLight - 0.30f) / 0.50f, 0.0f, 1.0f);
+	auto Smooth = [](float T) {
+		T = std::clamp(T, 0.0f, 1.0f);
+		return T * T * (3.0f - 2.0f * T);
+	};
+	// 同一条丝带与星星共用色相和色度：丝带更淡，星星稍亮一档，但仍是同一种半透明淡彩。
+	auto Tint = [&](float U, bool Star) {
+		float H = Rainbow ? Phase + U * 0.72f : PickedHue;
+		const float Sat = Rainbow ? (Star ? 0.57f : 0.62f) : PickedSat * (Star ? (0.64f - 0.08f * Soft) : (0.62f - 0.08f * Soft));
+		float Light;
+		if(Rainbow)
+			Light = Star ? 0.835f : 0.775f;
+		else if(Star)
+			Light = std::clamp(PickedLight + (1.0f - PickedLight) * 0.45f, 0.76f, 0.89f);
+		else
+			Light = std::clamp(PickedLight + (1.0f - PickedLight) * 0.35f, 0.72f, 0.86f);
+		H -= std::floor(H);
+		return color_cast<ColorRGBA>(ColorHSLA(H, std::clamp(Sat, 0.0f, 1.0f), std::clamp(Light, 0.0f, 1.0f), 1.0f));
+	};
+	// 透明度沿 U 近乎线性下降（没有头段陡降），宽度按 0.62 次幂持续收窄。
+	auto TailFade = [](float U) { return std::clamp(1.0f - U, 0.0f, 1.0f); };
+	auto WidthShape = [](float U) { return std::pow(std::clamp(1.0f - U, 0.0f, 1.0f), 0.62f); };
+
+	// raw[0] 是头部（移动时为 Cur 实时位置，冻结时为最后位置），后面是已采样点，U 严格递增。
+	constexpr int RAW_MAX = METEOR_MAX_POINTS + 1;
+	vec2 aRawPos[RAW_MAX];
+	float aRawU[RAW_MAX];
+	int RawN = 0;
+	if(HeadGap > 0.05f)
+	{
+		aRawPos[0] = HeadPos;
+		aRawU[0] = 0.0f;
+		RawN = 1;
+	}
+	for(int i = 0; i < m_MeteorCount; i++)
+	{
+		aRawPos[RawN] = m_aMeteorPos[i];
+		aRawU[RawN] = (HeadGap + (float)(m_MeteorHeadId - m_aMeteorId[i]) * METEOR_STEP) / FullLen;
+		RawN++;
+	}
+	if(RawN < 2)
+		return;
+	const float UOldRaw = aRawU[RawN - 1];
+	auto EndFade = [&](float U) {
+		const float Remaining = (UOldRaw - U) * FullLen;
+		return Smooth(std::clamp(Remaining / END_SOFT_LEN, 0.0f, 1.0f));
+	};
+
+	// 1) 沿轨迹的高斯圆角：σ=6 个采样点（约 18 世界单位），急弯也被抹成圆弧，不再有折角。
+	//    头尾端点固定，头部始终紧贴角色身后，不靠整体平移。
+	constexpr int KERNEL = 16;
+	vec2 aCtrl[RAW_MAX];
+	{
+		constexpr float SIGMA = 6.0f;
+		float aWeight[KERNEL + 1];
+		for(int d = 0; d <= KERNEL; d++)
+			aWeight[d] = std::exp(-0.5f * (float)(d * d) / (SIGMA * SIGMA));
+		for(int i = 0; i < RawN; i++)
+		{
+			vec2 Sum(0.0f, 0.0f);
+			float SumW = 0.0f;
+			const int J0 = std::max(0, i - KERNEL);
+			const int J1 = std::min(RawN - 1, i + KERNEL);
+			for(int j = J0; j <= J1; j++)
+			{
+				const float W = aWeight[std::abs(j - i)];
+				Sum += aRawPos[j] * W;
+				SumW += W;
+			}
+			aCtrl[i] = Sum / SumW;
+		}
+		aCtrl[0] = aRawPos[0];
+		aCtrl[RawN - 1] = aRawPos[RawN - 1];
+	}
+
+	// 2) 一次 Chaikin 细分：把控制点加密成圆滑的密集中心线，U 同步线性插值。
+	constexpr int DENSE_MAX = METEOR_MAX_POINTS * 2 + 2;
+	vec2 aDensePos[DENSE_MAX];
+	float aDenseU[DENSE_MAX];
+	int DenseN = 0;
+	aDensePos[0] = aCtrl[0];
+	aDenseU[0] = aRawU[0];
+	DenseN = 1;
+	for(int i = 0; i + 1 < RawN; i++)
+	{
+		const vec2 A = aCtrl[i];
+		const vec2 B = aCtrl[i + 1];
+		const float U0 = aRawU[i];
+		const float U1 = aRawU[i + 1];
+		aDensePos[DenseN] = A * 0.75f + B * 0.25f;
+		aDenseU[DenseN++] = U0 * 0.75f + U1 * 0.25f;
+		aDensePos[DenseN] = A * 0.25f + B * 0.75f;
+		aDenseU[DenseN++] = U0 * 0.25f + U1 * 0.75f;
+		if(i + 2 == RawN)
+		{
+			aDensePos[DenseN] = B;
+			aDenseU[DenseN++] = U1;
+		}
+	}
+
+	// 3) 法线与曲率限制：弯道内侧若半宽超过当地曲率半径就会折进去，按 0.90*R 夹住。
+	vec2 aDenseNormal[DENSE_MAX];
+	float aDenseHalfW[DENSE_MAX];
+	float aAllowed[DENSE_MAX];
+	for(int k = 0; k < DenseN; k++)
+		aAllowed[k] = 1.0e9f;
+	for(int k = 1; k + 1 < DenseN; k++)
+	{
+		const vec2 BA = aDensePos[k] - aDensePos[k - 1];
+		const vec2 CA = aDensePos[k + 1] - aDensePos[k - 1];
+		const vec2 CB = aDensePos[k + 1] - aDensePos[k];
+		const float CrossMag = std::fabs(BA.x * CA.y - BA.y * CA.x);
+		if(CrossMag > 1.0e-5f)
+		{
+			const float R = length(BA) * length(CB) * length(CA) / (2.0f * CrossMag);
+			aAllowed[k] = 0.90f * R;
+		}
+	}
+	if(DenseN > 2)
+	{
+		aAllowed[0] = aAllowed[1];
+		aAllowed[DenseN - 1] = aAllowed[DenseN - 2];
+	}
+	for(int k = 0; k < DenseN; k++)
+	{
+		vec2 Dir;
+		if(k == 0)
+			Dir = aDensePos[0] - aDensePos[1];
+		else if(k == DenseN - 1)
+			Dir = aDensePos[DenseN - 2] - aDensePos[DenseN - 1];
+		else
+			Dir = aDensePos[k - 1] - aDensePos[k + 1];
+		if(length(Dir) < 0.0001f)
+			Dir = vec2(1.0f, 0.0f);
+		Dir = normalize(Dir);
+		// 丝带左右对称，法线方向本身没有正反之分。急转到 180° 时相邻点的切线会穿过零点，
+		// 法线若跟着翻面会把同一帧的横向顶点拧成蝴蝶结；保持相邻法线同向，反折处的收尾交给下面的柔和过渡。
+		vec2 Normal(-Dir.y, Dir.x);
+		if(k > 0 && dot(Normal, aDenseNormal[k - 1]) < 0.0f)
+			Normal = Normal * -1.0f;
+		aDenseNormal[k] = Normal;
+		const float Desired = Width * 0.62f * WidthShape(aDenseU[k]);
+		aDenseHalfW[k] = std::max(0.0f, std::min(Desired, aAllowed[k]));
+	}
+
+	// 折返点：原来的尾巴沿同一条路折回，两层半透明网格叠在一起会变成一块忽然截断的实色补丁。
+	// 找出离头部最近的急转点 UTurn：靠近折点的现役带身用短距离渐变淡到 0，身后的旧段则随着
+	// 新带身重新长出来而慢慢让位。普通弯道不触发；整个过程只改透明度，不裁切、不重排位置。
+	constexpr int TURN_WINDOW = 4;
+	constexpr float TURN_RAMP = 36.0f;  // 现役带身在折点前最后 36 世界单位内柔化收尾
+	constexpr float TURN_BLEND = 52.0f; // 新带身走过 52 世界单位后，身后的折返旧段完全淡出
+	float TurnU = -1.0f;
+	for(int k = TURN_WINDOW; k + TURN_WINDOW < DenseN; k++)
+	{
+		const vec2 InVec = aDensePos[k] - aDensePos[k - TURN_WINDOW];
+		const vec2 OutVec = aDensePos[k + TURN_WINDOW] - aDensePos[k];
+		const float InLen = length(InVec);
+		const float OutLen = length(OutVec);
+		if(InLen < 0.05f || OutLen < 0.05f || dot(InVec, OutVec) / (InLen * OutLen) > -0.35f)
+			continue;
+		int End = k;
+		while(End + TURN_WINDOW < DenseN)
+		{
+			const vec2 NextIn = aDensePos[End + 1] - aDensePos[End + 1 - TURN_WINDOW];
+			const vec2 NextOut = aDensePos[End + 1 + TURN_WINDOW] - aDensePos[End + 1];
+			const float NextInLen = length(NextIn);
+			const float NextOutLen = length(NextOut);
+			if(NextInLen < 0.05f || NextOutLen < 0.05f || dot(NextIn, NextOut) / (NextInLen * NextOutLen) > -0.35f)
+				break;
+			End++;
+		}
+		const vec2 Forward = InVec / InLen;
+		int Tip = k;
+		float TipProj = dot(aDensePos[k], Forward);
+		for(int j = k + 1; j <= End; j++)
+		{
+			const float Proj = dot(aDensePos[j], Forward);
+			if(Proj > TipProj)
+			{
+				Tip = j;
+				TipProj = Proj;
+			}
+		}
+		TurnU = aDenseU[Tip];
+		break;
+	}
+	auto TurnFade = [&](float U) {
+		if(TurnU <= 0.0f)
+			return 1.0f;
+		const float TurnLen = TurnU * FullLen;
+		if(U >= TurnU)
+			return 1.0f - Smooth(std::clamp(TurnLen / TURN_BLEND, 0.0f, 1.0f));
+		const float RampLen = std::min(TURN_RAMP, TurnLen);
+		if(RampLen < 0.001f)
+			return 0.0f;
+		return Smooth(std::clamp((TurnU - U) * FullLen / RampLen, 0.0f, 1.0f));
+	};
+
+	const float VanishFade = m_MeteorFade;
+	ColorRGBA aDenseColor[DENSE_MAX];
+	for(int k = 0; k < DenseN; k++)
+	{
+		ColorRGBA C = Tint(aDenseU[k], false);
+		C.a = RIBBON_ALPHA * TailFade(aDenseU[k]) * EndFade(aDenseU[k]) * TurnFade(aDenseU[k]) * VanishFade;
+		aDenseColor[k] = C;
+	}
+
+	Graphics()->TextureClear();
+	Graphics()->BlendNormal();
+	Graphics()->QuadsBegin();
+
+	// 4) 丝带：单一连续网格。横向 13 列 × 12 条带，每条带顶点都落在同一条中心线/法线上，
+	//    相邻带共用整条边（同位置同颜色），不会叠出接缝色块。横向权重 1→0 平滑羽化，外缘 alpha 正好为 0。
+	const float aLateral[COLS] = {-1.0f, -0.86f, -0.70f, -0.54f, -0.38f, -0.20f, 0.0f, 0.20f, 0.38f, 0.54f, 0.70f, 0.86f, 1.0f};
+	float aColumnAlpha[COLS];
+	for(int c = 0; c < COLS; c++)
+	{
+		const float Edge = std::clamp((std::fabs(aLateral[c]) - 0.34f) / (1.0f - 0.34f), 0.0f, 1.0f);
+		aColumnAlpha[c] = 1.0f - Smooth(Edge);
+	}
+	for(int k = 0; k + 1 < DenseN; k++)
+	{
+		const float H0 = aDenseHalfW[k];
+		const float H1 = aDenseHalfW[k + 1];
+		const float A0 = aDenseColor[k].a;
+		const float A1 = aDenseColor[k + 1].a;
+		if((A0 <= 0.0006f || H0 < 0.02f) && (A1 <= 0.0006f || H1 < 0.02f))
+			continue;
+		const vec2 P0 = aDensePos[k];
+		const vec2 P1 = aDensePos[k + 1];
+		const vec2 N0 = aDenseNormal[k];
+		const vec2 N1 = aDenseNormal[k + 1];
+		for(int c = 0; c + 1 < COLS; c++)
+		{
+			const vec2 V00 = P0 + N0 * (aLateral[c] * H0);
+			const vec2 V01 = P0 + N0 * (aLateral[c + 1] * H0);
+			const vec2 V10 = P1 + N1 * (aLateral[c] * H1);
+			const vec2 V11 = P1 + N1 * (aLateral[c + 1] * H1);
+			ColorRGBA C00 = aDenseColor[k];
+			ColorRGBA C01 = aDenseColor[k];
+			ColorRGBA C10 = aDenseColor[k + 1];
+			ColorRGBA C11 = aDenseColor[k + 1];
+			C00.a *= aColumnAlpha[c];
+			C01.a *= aColumnAlpha[c + 1];
+			C10.a *= aColumnAlpha[c];
+			C11.a *= aColumnAlpha[c + 1];
+			Graphics()->SetColor4(C00, C01, C10, C11);
+			IGraphics::CFreeformItem Item(V00.x, V00.y, V01.x, V01.y, V10.x, V10.y, V11.x, V11.y);
+			Graphics()->QuadsDrawFreeform(&Item, 1);
+		}
+	}
+
+	// 在密集中心线上按 U 取位置/法线/局部半宽；星星和星屑都用它贴回真实渲染出的丝带。
+	auto SampleRibbon = [&](float U, vec2 &OutPos, vec2 &OutNormal, vec2 &OutTangent, float &OutHalfW) {
+		U = std::clamp(U, 0.0f, aDenseU[DenseN - 1]);
+		int Lo = 0;
+		int Hi = DenseN - 1;
+		if(U >= aDenseU[DenseN - 1])
+		{
+			Lo = DenseN - 2;
+			Hi = DenseN - 1;
+		}
+		else
+		{
+			while(Hi - Lo > 1)
+			{
+				const int Mid = (Lo + Hi) / 2;
+				if(aDenseU[Mid] <= U)
+					Lo = Mid;
+				else
+					Hi = Mid;
+			}
+		}
+		const float Den = aDenseU[Hi] - aDenseU[Lo];
+		const float Frac = Den > 1.0e-7f ? std::clamp((U - aDenseU[Lo]) / Den, 0.0f, 1.0f) : 0.0f;
+		OutPos = aDensePos[Lo] + (aDensePos[Hi] - aDensePos[Lo]) * Frac;
+		OutHalfW = aDenseHalfW[Lo] + (aDenseHalfW[Hi] - aDenseHalfW[Lo]) * Frac;
+		OutNormal = aDenseNormal[Lo] + (aDenseNormal[Hi] - aDenseNormal[Lo]) * Frac;
+		if(length(OutNormal) < 0.0001f)
+			OutNormal = aDenseNormal[Lo];
+		OutNormal = normalize(OutNormal);
+		OutTangent = vec2(OutNormal.y, -OutNormal.x);
+	};
+
+	// 圆角五角星：切掉尖角后用二次贝塞尔把每个角磨圆，再整体按最大半径归一。
+	// 轮廓内 66% 为单一同色贴片，外 34% 是该颜色向 alpha=0 的羽化环；没有描边、高光、光晕和闪烁。
+	auto DrawSoftStar = [&](vec2 Center, float Radius, float Tilt, const ColorRGBA &Color, float Alpha) {
+		if(Radius < 0.35f || Alpha <= 0.004f)
+			return;
+		constexpr int CORNERS = 10;
+		constexpr int STEPS = 4;
+		constexpr int OUTLINE = CORNERS * STEPS;
+		vec2 aCorner[CORNERS];
+		for(int k = 0; k < CORNERS; k++)
+		{
+			const float Ang = Tilt - PI * 0.5f + (float)k * PI / 5.0f;
+			const float Rad = Radius * ((k & 1) == 0 ? 1.0f : 0.53f);
+			aCorner[k] = Center + vec2(std::cos(Ang), std::sin(Ang)) * Rad;
+		}
+		vec2 aOutline[OUTLINE];
+		for(int k = 0; k < CORNERS; k++)
+		{
+			const vec2 Prev = aCorner[(k + CORNERS - 1) % CORNERS];
+			const vec2 V = aCorner[k];
+			const vec2 Next = aCorner[(k + 1) % CORNERS];
+			const float Cut = ((k & 1) == 0) ? 0.42f : 0.32f;
+			const vec2 A = V + (Prev - V) * Cut;
+			const vec2 B = V + (Next - V) * Cut;
+			for(int s = 0; s < STEPS; s++)
+			{
+				const float T = (float)s / (float)STEPS;
+				const vec2 P1 = A + (V - A) * T;
+				const vec2 P2 = V + (B - V) * T;
+				aOutline[k * STEPS + s] = P1 + (P2 - P1) * T;
+			}
+		}
+		float MaxDist = 0.001f;
+		for(int k = 0; k < OUTLINE; k++)
+			MaxDist = std::max(MaxDist, distance(aOutline[k], Center));
+		const float Norm = Radius / MaxDist;
+		for(int k = 0; k < OUTLINE; k++)
+			aOutline[k] = Center + (aOutline[k] - Center) * Norm;
+
+		constexpr float INNER = 0.66f;
+		IGraphics::CFreeformItem aFill[OUTLINE];
+		for(int k = 0; k < OUTLINE; k++)
+		{
+			const vec2 A = Center + (aOutline[k] - Center) * INNER;
+			const vec2 B = Center + (aOutline[(k + 1) % OUTLINE] - Center) * INNER;
+			aFill[k] = IGraphics::CFreeformItem(Center.x, Center.y, A.x, A.y, B.x, B.y, B.x, B.y);
+		}
+		Graphics()->SetColor(Color.r, Color.g, Color.b, Alpha);
+		Graphics()->QuadsDrawFreeform(aFill, OUTLINE);
+		ColorRGBA InnerColor = Color;
+		InnerColor.a = Alpha;
+		ColorRGBA OuterColor = Color;
+		OuterColor.a = 0.0f;
+		for(int k = 0; k < OUTLINE; k++)
+		{
+			const int Next = (k + 1) % OUTLINE;
+			const vec2 A = Center + (aOutline[k] - Center) * INNER;
+			const vec2 B = Center + (aOutline[Next] - Center) * INNER;
+			const vec2 C = aOutline[k];
+			const vec2 D = aOutline[Next];
+			Graphics()->SetColor4(InnerColor, InnerColor, OuterColor, OuterColor);
+			IGraphics::CFreeformItem Ring(A.x, A.y, B.x, B.y, C.x, C.y, D.x, D.y);
+			Graphics()->QuadsDrawFreeform(&Ring, 1);
+		}
+	};
+
+	// 小星屑：极小的径向柔点（中心淡彩、边缘 alpha=0），同样不用加色发光。
+	auto DrawSoftDust = [&](vec2 Center, float Radius, const ColorRGBA &Color, float Alpha) {
+		if(Radius < 0.15f || Alpha <= 0.003f)
+			return;
+		constexpr int SEGMENTS = 10;
+		IGraphics::CFreeformItem aTriangles[SEGMENTS];
+		for(int k = 0; k < SEGMENTS; k++)
+		{
+			const float A0 = 2.0f * PI * (float)k / (float)SEGMENTS;
+			const float A1 = 2.0f * PI * (float)(k + 1) / (float)SEGMENTS;
+			const vec2 P0 = Center + vec2(std::cos(A0), std::sin(A0)) * Radius;
+			const vec2 P1 = Center + vec2(std::cos(A1), std::sin(A1)) * Radius;
+			aTriangles[k] = IGraphics::CFreeformItem(Center.x, Center.y, P0.x, P0.y, P1.x, P1.y, P1.x, P1.y);
+		}
+		ColorRGBA InnerColor = Color;
+		InnerColor.a = Alpha;
+		ColorRGBA OuterColor = Color;
+		OuterColor.a = 0.0f;
+		Graphics()->SetColor4(InnerColor, OuterColor, OuterColor, OuterColor);
+		Graphics()->QuadsDrawFreeform(aTriangles, SEGMENTS);
+	};
+
+	// 5) 星星：位置只由它绑定的 OwnerId 采样点决定（U 随角色前进自然向后流），
+	//    不随剩余轨迹长度重新分段，所以停下后原地随丝带一起淡出。
+	for(int i = 0; i < m_MeteorStarCount; i++)
+	{
+		const SMeteorStar &Star = m_aMeteorStars[i];
+		const float U = (HeadGap + (float)(m_MeteorHeadId - Star.m_OwnerId) * METEOR_STEP) / FullLen;
+		if(U < 0.0f || U >= 1.0f)
+			continue;
+		const float FadeMul = TailFade(U) * EndFade(U) * TurnFade(U) * VanishFade;
+		if(FadeMul <= 0.002f)
+			continue;
+		vec2 C;
+		vec2 N;
+		vec2 T;
+		float H = 0.0f;
+		SampleRibbon(U, C, N, T, H);
+		const float DesiredH = Width * 0.62f * WidthShape(U);
+		float Radius = Width * Star.m_Size * WidthShape(U);
+		if(DesiredH > 0.001f)
+			Radius *= std::min(1.0f, H / DesiredH);
+		const vec2 StarCenter = C + N * (Star.m_Lateral * H);
+		DrawSoftStar(StarCenter, Radius, Star.m_Tilt, Tint(U, true), Star.m_Alpha * FadeMul);
+	}
+
+	// 6) 星屑：每 1/0.07≈14 个采样点才出 1 颗，沿丝带左右边缘外侧小幅飘开；
+	//    位置锚定在采样点 Id 上，偏移随 U 慢慢增大，不脱离轨迹乱飞、也没有独立寿命。
+	for(int j = 0; j < m_MeteorCount; j++)
+	{
+		const int Id = m_aMeteorId[j];
+		if(Rand(Id, 301) >= 0.07f)
+			continue;
+		const float U = (HeadGap + (float)(m_MeteorHeadId - Id) * METEOR_STEP) / FullLen;
+		if(U <= 0.002f || U >= 1.0f)
+			continue;
+		const float FadeMul = TailFade(U) * EndFade(U) * TurnFade(U) * VanishFade;
+		if(FadeMul <= 0.004f)
+			continue;
+		vec2 C;
+		vec2 N;
+		vec2 T;
+		float H = 0.0f;
+		SampleRibbon(U, C, N, T, H);
+		const float R1 = Rand(Id, 311);
+		const float R2 = Rand(Id, 312);
+		const float R3 = Rand(Id, 313);
+		const float Side = Rand(Id, 314) < 0.5f ? -1.0f : 1.0f;
+		const float Out = H * (0.90f + (0.30f + 0.25f * R1) * U) + Width * 0.045f * (0.35f + 0.65f * R2) * U;
+		vec2 DustPos = C + N * (Side * Out);
+		DustPos += T * ((R3 - 0.5f) * Width * 0.06f * U);
+		const float Radius = Width * (0.042f + 0.028f * R2) * (0.70f + 0.30f * WidthShape(U));
+		DrawSoftDust(DustPos, Radius, Tint(U, true), 0.85f * FadeMul);
+	}
+
+	Graphics()->QuadsEnd();
+	Graphics()->BlendNormal();
 	Graphics()->SetColor(1.0f, 1.0f, 1.0f, 1.0f);
 }
 

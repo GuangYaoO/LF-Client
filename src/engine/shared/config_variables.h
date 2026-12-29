@@ -213,6 +213,7 @@ MACRO_CONFIG_INT(ClShowTrailLength, show_trail_length, 55, 0, 100, CFGFLAG_CLIEN
 MACRO_CONFIG_INT(ClShowTrailWidth, show_trail_width, 22, 4, 64, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail width in world units")
 MACRO_CONFIG_COL(ClShowTrailColor, show_trail_color, 8903078, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail color")
 MACRO_CONFIG_INT(ClShowTrailRainbow, show_trail_rainbow, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Rainbow motion trail (overrides the trail color)")
+MACRO_CONFIG_INT(ClShowTrailStyle, show_trail_style, 0, 0, 4, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Motion trail style (0 = classic, 1 = glow, 4 = meteor; legacy 2/3 map to glow)")
 MACRO_CONFIG_INT(ClShowTrailFade, show_trail_fade, 45, 0, 100, CFGFLAG_CLIENT | CFGFLAG_SAVE, "How long the trail takes to disappear after you stop (0 = fastest, 100 = slowest)")
 MACRO_CONFIG_INT(ClShowPlayerRow, show_player_row, 1, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw a row of player icons at the top of the screen, greyed out when they fall in water")
 MACRO_CONFIG_INT(ClShowNetStats, show_net_stats, 0, 0, 1, CFGFLAG_CLIENT | CFGFLAG_SAVE, "Draw network diagnostics (rates, prediction time, ping) in the top left corner")
